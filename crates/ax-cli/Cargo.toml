@@ -1,0 +1,25 @@
+[package]
+name = "ax-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone CLI and stdio JSON-RPC MCP server (`ax`) for the aemacs-index engine."
+
+[[bin]]
+name = "ax"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+aemacs-index = { version = "0.1.0", path = "../aemacs-index" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

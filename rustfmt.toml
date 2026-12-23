@@ -1,0 +1,4 @@
+# rustfmt.toml (standard stable rustfmt configuration)
+
+edition = "2024"
+style_edition = "2024"

@@ -1,0 +1,227 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 480" width="840" height="840" fill="none">
+  <defs>
+    <!-- Subtle Ambient Violet-Gold Forge Halo -->
+    <radialGradient id="auraGlow" cx="50%" cy="48%" r="46%">
+      <stop offset="0%" stop-color="#A855F7" stop-opacity="0.19"/>
+      <stop offset="48%" stop-color="#F59E0B" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Weathered Grey Nordic/Franconian Granite Blade Body -->
+    <linearGradient id="stoneBlade" x1="10" y1="-130" x2="175" y2="10" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#333B48"/>
+      <stop offset="38%" stop-color="#4C5667"/>
+      <stop offset="78%" stop-color="#697689"/>
+      <stop offset="100%" stop-color="#7E8C9F"/>
+    </linearGradient>
+
+    <!-- Honed Moon-Slate Cutting Bevel -->
+    <linearGradient id="edgeBevel" x1="125" y1="-145" x2="185" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="34%" stop-color="#E2E8F0"/>
+      <stop offset="72%" stop-color="#94A3B8"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+
+    <!-- Socket Boss Weathered Stone -->
+    <linearGradient id="bossStone" x1="-30" y1="-120" x2="28" y2="-35" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#657285"/>
+      <stop offset="50%" stop-color="#3F4857"/>
+      <stop offset="100%" stop-color="#252B35"/>
+    </linearGradient>
+
+    <!-- Curved Dark Ash / Iron-Oak Haft -->
+    <linearGradient id="haftWood" x1="-30" y1="-110" x2="20" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4D4245"/>
+      <stop offset="45%" stop-color="#332B2E"/>
+      <stop offset="100%" stop-color="#1C1719"/>
+    </linearGradient>
+
+    <!-- Molten 24k Kintsugi Gold -->
+    <linearGradient id="kintsugiGold" x1="-10" y1="-115" x2="160" y2="15" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="36%" stop-color="#FBBF24"/>
+      <stop offset="74%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#B45309"/>
+    </linearGradient>
+
+    <!-- Arcane Violet-Gold Heart Crystal -->
+    <radialGradient id="heartGem" cx="38%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#FAE8FF"/>
+      <stop offset="36%" stop-color="#C084FC"/>
+      <stop offset="75%" stop-color="#7E22CE"/>
+      <stop offset="100%" stop-color="#3B0764"/>
+    </radialGradient>
+
+    <!-- ClipPath for Leather Wrap on the Curved Frankish Handle -->
+    <clipPath id="haftClip">
+      <path d="M -12,-124
+               C -14,-74 -18,-18 -24,42
+               C -29,98 -38,148 -28,196
+               L 0,201
+               C -8,148 0,96 5,40
+               C 10,-18 12,-74 12,-124
+               Z"/>
+    </clipPath>
+
+    <filter id="axeShadow" x="-18%" y="-18%" width="136%" height="136%">
+      <feDropShadow dx="0" dy="9" stdDeviation="8" flood-color="#090D16" flood-opacity="0.42"/>
+    </filter>
+    <filter id="goldGlow" x="-35%" y="-35%" width="170%" height="170%">
+      <feGaussianBlur stdDeviation="2.0" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <!-- Subtle Runic Compass Backdrop -->
+  <circle cx="240" cy="242" r="196" fill="url(#auraGlow)"/>
+  <circle cx="240" cy="242" r="174" stroke="#64748B" stroke-opacity="0.24" stroke-width="1.5" stroke-dasharray="5 8"/>
+  <circle cx="240" cy="242" r="160" stroke="#D97706" stroke-opacity="0.25" stroke-width="1.1"/>
+  <g stroke="#94A3B8" stroke-opacity="0.34" stroke-width="1.6" stroke-linecap="round">
+    <line x1="240" y1="58" x2="240" y2="70"/>
+    <line x1="240" y1="414" x2="240" y2="426"/>
+    <line x1="56" y1="242" x2="68" y2="242"/>
+    <line x1="412" y1="242" x2="424" y2="242"/>
+  </g>
+
+  <!-- ================= MUSEUM-AUTHENTIC KINTSUGI FRANZISKA (FORWARD-STRIKE POSE) ================= -->
+  <!-- Rotated +16° so the axe leans dynamically forward into the strike while the cutting edge faces cleanly right/forward! -->
+  <g transform="translate(202, 246) rotate(16)" filter="url(#axeShadow)">
+
+    <!-- 1. AUTHENTIC CURVED FRANKISH ASH/IRON-OAK HAFT -->
+    <path d="M -12,-124
+             C -14,-74 -18,-18 -24,42
+             C -29,98 -38,148 -28,196
+             L 0,201
+             C -8,148 0,96 5,40
+             C 10,-18 12,-74 12,-124
+             Z"
+          fill="url(#haftWood)" stroke="#13161C" stroke-width="2.2" stroke-linejoin="round"/>
+    <!-- Natural curved wood grain -->
+    <path d="M -1,-116 C -2,-44 -9,34 -16,108 C -19,144 -19,170 -14,194"
+          stroke="#6E5E63" stroke-opacity="0.38" stroke-width="1.3" stroke-linecap="round"/>
+
+    <!-- Authentic Flush Wedged Haft Top (Wood protruding slightly above the eye with golden iron wedge, zero fake spear-cone!) -->
+    <path d="M -12.5,-124 C -6,-129 6,-129 12.5,-124 L 13,-114 L -13,-114 Z"
+          fill="#4A3F42" stroke="#15181F" stroke-width="2" stroke-linejoin="round"/>
+    <line x1="-6" y1="-125" x2="6" y2="-125" stroke="url(#kintsugiGold)" stroke-width="2.4" stroke-linecap="round"/>
+
+    <!-- THE 4 GOLDEN FORGE RINGS BELOW THE SOCKET (THE 4 LAYERS OF AX!) -->
+    <g stroke="#1C1917" stroke-width="1.2">
+      <rect x="-16.5" y="-34" width="31" height="5.8" rx="2" fill="url(#kintsugiGold)"/>
+      <rect x="-17.2" y="-25.5" width="31" height="5.8" rx="2" fill="url(#kintsugiGold)"/>
+      <rect x="-18.0" y="-17" width="31" height="5.8" rx="2" fill="url(#kintsugiGold)"/>
+      <rect x="-18.8" y="-8.5" width="31" height="5.8" rx="2" fill="url(#kintsugiGold)"/>
+    </g>
+
+    <!-- Cross-Wrapped Leather Throwing/Battle Grip (Clipped cleanly to the curved shaft!) -->
+    <g clip-path="url(#haftClip)">
+      <polygon points="-38,82 12,86 4,178 -44,174" fill="#231D20" fill-opacity="0.58"/>
+      <path d="M -38,88 L 10,98 M -39,102 L 9,112 M -40,116 L 8,126 M -41,130 L 7,140 M -41,144 L 6,154 M -40,158 L 5,168
+               M 8,88 L -39,100 M 7,102 L -40,114 M 6,116 L -41,128 M 5,130 L -41,142 M 4,144 L -40,156 M 3,158 L -39,170"
+            stroke="#5E4F55" stroke-width="2.2" stroke-linecap="round"/>
+      <line x1="-36" y1="84" x2="10" y2="90" stroke="url(#kintsugiGold)" stroke-width="2.5"/>
+      <line x1="-40" y1="172" x2="4" y2="177" stroke="url(#kintsugiGold)" stroke-width="2.5"/>
+    </g>
+
+    <!-- Flared Pommel Cap with Violet Kintsugi Stud -->
+    <polygon points="-31,191 2,196 4,208 -15,216 -34,204" fill="#3F4857" stroke="#171C24" stroke-width="2" stroke-linejoin="round"/>
+    <circle cx="-15" cy="204" r="4.2" fill="url(#heartGem)" stroke="url(#kintsugiGold)" stroke-width="1.4"/>
+
+    <!-- ================= 2. TRUE ARCHAEOLOGICAL S-ARCHED FRANZISKA BLADE ================= -->
+    <!-- Notice the exact Wikipedia S-curve:
+         - Top spine starts at socket (18, -108), dips slightly concave to (62, -103), then sweeps convexly UP & FORWARD
+           to the prominent leading Upper Horn (154, -138)!
+         - Cutting edge arcs cleanly forward and downward (with 1 authentic battle notch!) from Upper Horn (154, -138)
+           through forward belly (177, -72) down to the sharp Lower Horn / Beard Point (142, 4)!
+         - Bottom edge curves deeply concave inward ("elbow" / obtuse angle) from Lower Horn (142, 4) back to socket (16, -48)! -->
+    <path d="M -20,-110
+             L -32,-100 L -32,-62 L -20,-50
+             L 16,-48
+             C 42,-56 78,-52 142,4
+             C 150,-6 157,-17 163,-29
+             L 155,-35
+             L 166,-41
+             C 178,-73 174,-108 154,-138
+             C 114,-114 74,-99 44,-104
+             C 32,-106 24,-109 18,-111
+             Z"
+          fill="url(#stoneBlade)" stroke="#171C24" stroke-width="2.4" stroke-linejoin="round"/>
+
+    <!-- Subtle Frankish Poll / Counter-Cheek at Back of Socket -->
+    <polygon points="-20,-108 -32,-100 -32,-62 -20,-52" fill="#7D8B9E" fill-opacity="0.38"/>
+    <polygon points="-32,-98 -38,-93 -38,-69 -32,-64" fill="#94A3B8" stroke="#1D242F" stroke-width="1.7" stroke-linejoin="round"/>
+
+    <!-- Broad Honed Moon-Slate Cutting Bevel (from Upper Horn (154,-138) down to Lower Horn (142,4)) -->
+    <path d="M 154,-138
+             C 174,-108 178,-73 166,-41
+             L 155,-35
+             L 163,-29
+             C 157,-17 150,-6 142,4
+             C 133,-4 126,-12 120,-20
+             C 139,-52 142,-92 126,-124
+             C 136,-128 145,-133 154,-138
+             Z"
+          fill="url(#edgeBevel)" stroke="#334155" stroke-width="1.5" stroke-linejoin="round"/>
+
+    <!-- Razor Specular Cutting-Edge Highlight -->
+    <path d="M 154,-136 C 172,-107 176,-73 165,-42 L 155,-35 L 162,-29 C 156,-18 150,-7 142,2"
+          stroke="#F8FAFC" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.93"/>
+
+    <!-- Chiseled Planar Stone Facets & Nordic-Frankish Geometric Engraving along Upper S-Spine -->
+    <polygon points="20,-107 68,-102 126,-124 98,-84 20,-82" fill="#CBD5E1" fill-opacity="0.18"/>
+    <polygon points="18,-52 66,-50 120,-20 96,-48 18,-62" fill="#141922" fill-opacity="0.34"/>
+    <path d="M 34,-99 L 44,-104 L 52,-98 L 63,-104 L 72,-99 L 84,-107 L 93,-103 L 105,-112"
+          stroke="url(#kintsugiGold)" stroke-opacity="0.80" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- KINTSUGI MOLTEN GOLD AST + PAGERANK GRAPH VEINS HEALING THE WEATHERED STONE BLADE -->
+    <g filter="url(#goldGlow)" stroke="url(#kintsugiGold)" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Primary fractured trunk from central eye -->
+      <path d="M 22,-80 L 52,-82 L 84,-94 L 122,-112" stroke-width="2.9"/>
+      <!-- Mid AST / Graph branch -->
+      <path d="M 84,-94 L 106,-72 L 135,-76" stroke-width="2.4"/>
+      <!-- Lower beard-point branch -->
+      <path d="M 52,-82 L 76,-58 L 106,-42 L 124,-28" stroke-width="2.6"/>
+      <!-- Graph cycle link -->
+      <path d="M 76,-58 L 106,-72" stroke-width="2.0"/>
+      <!-- Arcane Violet Kintsugi inner resonance -->
+      <path d="M 23,-76 L 52,-78 L 75,-58" stroke="#E9D5FF" stroke-opacity="0.86" stroke-width="1.25"/>
+    </g>
+    <!-- Glowing Gold AST / PPR Hub Nodes -->
+    <g fill="#FEF9C3" stroke="#D97706" stroke-width="1.2">
+      <circle cx="52" cy="-82" r="3.1"/>
+      <circle cx="84" cy="-94" r="3.2"/>
+      <circle cx="76" cy="-58" r="3.1"/>
+      <circle cx="106" cy="-72" r="3.4"/>
+      <circle cx="106" cy="-42" r="2.5"/>
+    </g>
+
+    <!-- ================= 3. OCTAGONAL AXE-EYE SOCKET & VIOLET-GOLD KINTSUGI HEART ================= -->
+    <polygon points="-19,-115 19,-115 26,-100 26,-56 19,-42 -19,-42 -26,-56 -26,-100"
+             fill="url(#bossStone)" stroke="#171C24" stroke-width="2.4" stroke-linejoin="round"/>
+    <polygon points="-19,-115 19,-115 14,-105 -14,-105 -19,-95 -19,-52 -26,-56 -26,-100"
+             fill="#94A3B8" fill-opacity="0.28"/>
+    <polygon points="-13.5,-106 13.5,-106 19,-95 19,-61 13.5,-50 -13.5,-50 -19,-61 -19,-95"
+             fill="#232934" stroke="url(#kintsugiGold)" stroke-width="2.0" stroke-linejoin="round"/>
+
+    <!-- Pure-Path Nordic Rune Marks above & below gem -->
+    <path d="M 0,-101 L 0,-94 M -5,-98 L 0,-95 L 5,-98
+             M 0,-62 L 0,-55 M -5,-58 L 0,-61 L 5,-58"
+          stroke="url(#kintsugiGold)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- Arcane Violet-Gold Kintsugi Heart Crystal -->
+    <polygon points="0,-93 13.5,-78 0,-63 -13.5,-78"
+             fill="url(#heartGem)" stroke="url(#kintsugiGold)" stroke-width="2.2" stroke-linejoin="round" filter="url(#goldGlow)"/>
+    <polygon points="0,-93 13.5,-78 0,-78" fill="#FAE8FF" fill-opacity="0.36"/>
+    <path d="M -9,-80 L -1,-76 L 4,-81 L 9,-77" stroke="#FEF08A" stroke-width="1.6" stroke-linecap="round"/>
+  </g>
+
+  <!-- Kinetic Forward-Throw Sparks & Floating Kintsugi Embers -->
+  <g filter="url(#goldGlow)">
+    <polygon points="402,144 412,139 406,151" fill="#FDE68A"/>
+    <circle cx="418" cy="196" r="2.6" fill="#C084FC"/>
+    <circle cx="382" cy="108" r="2.3" fill="#FBBF24"/>
+    <circle cx="116" cy="366" r="2.3" fill="#C084FC"/>
+    <circle cx="102" cy="176" r="2.1" fill="#FBBF24"/>
+  </g>
+</svg>

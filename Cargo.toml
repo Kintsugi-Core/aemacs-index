@@ -1,0 +1,108 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aemacs-index",
+    "crates/ax-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Maxi Wolff <smile13241324@gmail.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kintsugi-core/aemacs-index"
+description = "Deterministic 4-layer code-intelligence, graph-ranking (PPR/Leiden), SCIP/LSP causal slicing, and structural AST refactoring engine."
+
+[workspace.dependencies]
+# --- Syntax & Tree-Sitter Grammars ---
+tree-sitter = "0.27.3"
+tree-sitter-language = "0.1.9"
+tree-sitter-rust = "0.24.2"
+tree-sitter-clojure-orchard = "0.2.9"
+tree-sitter-python = "0.25.0"
+tree-sitter-haskell = "0.24.1"
+tree-sitter-go = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+
+# --- Capability-Scoped Filesystem & OS Primitives ---
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
+cap-tempfile = "4.0.3"
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
+
+# --- Hashing, Compression & Binary Serialization (Zero mmap / Zero unsafe LZ4) ---
+blake3 = { version = "1.8.9", default-features = false, features = ["std"] }
+sha2 = "0.11.3"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+
+# --- Concurrency, Traversal, Search & Diffing ---
+rayon = "1.12.0"
+ignore = "0.4.35"
+globset = "0.4.22"
+regex = "1.13.2"
+aho-corasick = "1.1.5"
+similar = "3.3.0"
+
+# --- Serialization, Schemas & Errors ---
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+schemars = "1.2.3"
+thiserror = "2.0.21"
+
+# --- Document & SCIP Ingestion (Zero C-archive bloat / Zero async runtimes) ---
+zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+quick-xml = { version = "0.42.0", default-features = false }
+lopdf = { version = "0.48.0", default-features = false }
+prost = { version = "0.14.6", default-features = false, features = ["std", "derive"] }
+
+# --- CLI (Bound ONLY in crates/ax-cli) ---
+clap = { version = "4.6.10", features = ["derive", "env"] }
+
+# --- Dev & Property-Based Testing ---
+proptest = "1.12.0"
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "deny"
+unreachable_pub = "deny"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+# --- 1. Die globalen Lint-Gruppen ---
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+
+# --- 2. Funktionale Reinheit (Functional Purity) ---
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+manual_map = "deny"
+manual_let_else = "deny"
+redundant_closure_for_method_calls = "deny"
+
+# --- 3. Async / Tokio Safety ---
+future_not_send = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+
+# --- 4. Extreme Typ-Sicherheit & API-Design ---
+as_conversions = "deny"
+cast_possible_truncation = "deny"
+cast_lossless = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+must_use_candidate = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

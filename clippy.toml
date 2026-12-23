@@ -1,0 +1,7 @@
+# Production code in crates/* enforces 0% unwrap(), expect(), and panic!() via workspace Cargo.toml.
+# Permit ergonomic unwrap/expect inside #[cfg(test)] modules and integration tests/*.rs under --all-targets.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+# Recognized proper nouns so clippy::doc_markdown does not force literal Markdown
+# backticks into user-facing clap `--help` summaries (".." retains Clippy defaults).
+doc-valid-idents = ["PageRank", "CommonMark", "OpenDocument", "WordprocessingML", ".."]

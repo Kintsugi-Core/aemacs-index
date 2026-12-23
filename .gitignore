@@ -1,0 +1,25 @@
+# Build & SBOM artifacts
+/target/
+/build/
+/.cargo-home/
+
+# Local incremental index cache
+/.aemacs-index/
+
+# Local workspace & scratch directories
+/docs/
+/.agents/
+/playtest/
+
+# Python caches & tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+.venv/
+
+# Editor / OS swap files
+*.swp
+.DS_Store
