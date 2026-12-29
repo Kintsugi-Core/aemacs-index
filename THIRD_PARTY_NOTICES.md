@@ -7,7 +7,7 @@ and `cargo metadata --offline --locked`, and verified against the permissive lic
 in `deny.toml`.
 
 - **Third-party crates:** 202
-- **`Cargo.lock` SHA-256:** `8757f13c576057d8660f9c7b84c8979a5d31542239cd18d190c0119212be80bc`
+- **`Cargo.lock` SHA-256:** `0de60c3cc44e54739677266203193e45c80eba71228f7736b0cdfe3ace357422`
 
 | Crate | Version | SPDX License | Repository |
 | :--- | :--- | :--- | :--- |

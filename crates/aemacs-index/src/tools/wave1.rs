@@ -7,7 +7,7 @@ use std::io::Read as _;
 use rayon::prelude::*;
 
 use crate::context::{OnFileModifiedBridge, WorkspaceContext};
-use crate::doc::{effective_max_bytes, inspect_doc_bytes};
+use crate::doc::{effective_max_bytes, inspect_doc_bytes_with_options, sha256_hex};
 use crate::error::AxError;
 use crate::fs::{
     AtomicWriter, IO_CHUNK_BYTES, ReadOutcome, VirtualFileState, VirtualOverlay, WriteGuardOptions,
@@ -1011,6 +1011,18 @@ pub(crate) fn execute_inject_section(
         });
     }
 
+    if let Some(expected_sha) = input.expected_file_sha256.as_deref() {
+        let actual_sha = sha256_hex(before.as_bytes());
+        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
+            return Err(AxError::PreconditionOrGuardFailed {
+                message: format!(
+                    "optimistic concurrency mismatch for '{}': expected file sha256 '{expected_sha}', found '{actual_sha}'",
+                    rel_path.as_str()
+                ),
+            });
+        }
+    }
+
     let (after, injections_applied) =
         apply_inject_section_str(&before, &input.target, &input.content)?;
 
@@ -1116,8 +1128,7 @@ impl AxTool for InspectDocTool {
     const FAMILY_ID: &'static str = "#13b";
     const WAVE: DeliveryWave = DeliveryWave::Wave1;
     const ANNOTATIONS: McpToolAnnotations = McpToolAnnotations::READ_ONLY;
-    const SUMMARY: &'static str =
-        "Extracts bounded text sections from ODT, DOCX, and PDF documents safely.";
+    const SUMMARY: &'static str = "Extracts bounded text sections and heading outlines from ODT, DOCX, PDF, Markdown, and Org documents safely.";
 
     fn execute(ctx: &WorkspaceContext, input: Self::Input) -> Result<Self::Output, AxError> {
         execute_inspect_doc(ctx, None, &input)
@@ -1154,13 +1165,15 @@ pub(crate) fn execute_inspect_doc(
         read_confined_bounded(ctx, &rel_path, effective_cap)?
     };
 
-    inspect_doc_bytes(
+    inspect_doc_bytes_with_options(
         rel_path.as_str(),
         &raw_bytes,
         input.format_hint,
         input.page_or_section_range,
         input.max_output_tokens,
         input.max_decompressed_bytes,
+        input.outline_only,
+        input.heading_path.as_deref(),
     )
 }
 

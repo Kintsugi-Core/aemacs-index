@@ -62,17 +62,29 @@ Read the full engineering walkthrough in **[`architecture/ARCHITECTURE.md`](arch
 
 ---
 
-## 60-Second Build & Quickstart
+## 60-Second Install & Quickstart
 
-### Build and Install
+### Install from `crates.io`
 
-Requires a Rust toolchain supporting the **2024 edition** (`Cargo.lock` is checked in for reproducible `--locked` builds).
+Requires a Rust toolchain supporting the **2024 edition**:
+
+```bash
+# Install the standalone `ax` CLI & MCP stdio server binary
+cargo install ax-cli --locked
+
+# Or embed the synchronous/`rayon` core engine directly in a Rust crate
+cargo add aemacs-index
+```
+
+### Build from Source
+
+`Cargo.lock` is checked into the repository for deterministic `--locked` builds:
 
 ```bash
 # Build the optimized release binary
 cargo build --workspace --release --locked
 
-# Optional: install `ax` onto your PATH
+# Optional: install `ax` from your local checkout onto PATH
 cargo install --path crates/ax-cli --locked
 ```
 
@@ -101,6 +113,11 @@ ax --repo . spans crates/aemacs-index/src/token.rs --lines 61:80
 
 # 7. Emit machine-readable JSON on stdout and JSONL phase timings strictly on stderr
 ax --repo . --json --timings search "ReadRecipe" --include "crates/**/*.rs"
+
+# 8. Inspect an Org-mode or Markdown heading skeleton, extract a subtree, and mutate it safely
+ax --repo . inspect-doc notes.org --outline
+ax --repo . inspect-doc notes.org --heading "Roadmap" --heading "v0.2.0"
+ax --repo . inject notes.org --format org --heading "Roadmap" --heading "v0.2.0" --action append_body --content "- Shipped dynamic MCP workspace routing"
 ```
 
 Example `ax skeleton` header output (verified live on this repository):
@@ -117,7 +134,27 @@ Example `ax skeleton` header output (verified live on this repository):
 
 `ax serve --mcp` exposes all 16 tools over **FD 1-pure stdio JSON-RPC 2.0**, supporting both newline-delimited JSON and `Content-Length` wire framing. It negotiates MCP protocol versions `2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05` (with a `64 KiB` read buffer and a `32 MiB` frame cap).
 
-Drop this snippet into your MCP host configuration:
+### Global, Repository-Independent Registration (Recommended)
+
+Register `ax` **once** globally in your MCP client—no hardcoded per-project `--repo` flag required. `ax serve --mcp` dynamically resolves active repositories from MCP client workspace roots or an optional per-call `"repo"` parameter on any tool invocation, caching confined handles inside a bounded LRU `WorkspacePool`:
+
+```json
+{
+  "mcpServers": {
+    "aemacs-index": {
+      "command": "ax",
+      "args": [
+        "serve",
+        "--mcp"
+      ]
+    }
+  }
+}
+```
+
+### Multi-Workspace Directory Confinement (`--allow-root`)
+
+To restrict dynamic MCP workspace resolution strictly beneath one or more approved parent directories (while still switching seamlessly across every repository inside them), pass repeatable `--allow-root` flags:
 
 ```json
 {
@@ -127,15 +164,15 @@ Drop this snippet into your MCP host configuration:
       "args": [
         "serve",
         "--mcp",
-        "--repo",
-        "/path/to/your/repository"
+        "--allow-root",
+        "/path/to/your/projects"
       ]
     }
   }
 }
 ```
 
-Replace `"ax"` with the full path to `target/release/ax` if you did not run `cargo install`. Pass `--no-ignore` if you want traversal and search tools to include `.gitignore`d local scratchpad directories.
+*(Note: Replace `"ax"` with the full path to `target/release/ax` if you did not run `cargo install`. Passing `--repo /path/to/your/repository` also remains supported when pinning a server instance to a single workspace, and `--no-ignore` includes `.gitignore`d scratchpad directories during traversal and search.)*
 
 ---
 
@@ -177,7 +214,7 @@ Every capability is available both as an `ax` CLI subcommand and as a strongly t
 | `ax read-many` | `read_many_files` | `[PATHS]...`, `--token-budget` (default `8192`), `--no-skeleton-fallback` | Batch-ingests multiple files within a strict token budget with optional skeleton fallback. |
 | `ax search` | `grep_search` | `[PATTERN]`, `--regex`, `--case` (`sensitive`, `insensitive`, `smart`), `--include`, `--exclude`, `-C/--context`, `--max-matches` | Searches confined workspace files using literal or linear-time regular-expression patterns. |
 | `ax verify` | `verify_hashes` | `[TARGETS]...` (`PATH`, `PATH:BLAKE3_8`, or `PATH:blake3=H,sha256=H`) | Verifies expected `BLAKE3` and `SHA-256` digests across workspace files; bare paths compute fresh dual `BLAKE3` and `SHA-256` digests. |
-| `ax inspect-doc` | `inspect_doc` | `[PATH]`, `--format` (`odt`, `docx`, `pdf`), `--range START:END`, `--max-output-tokens`, `--max-decompressed-bytes` | Extracts bounded text sections from ODT, DOCX, and PDF documents safely. |
+| `ax inspect-doc` | `inspect_doc` | `[PATH]`, `--format` (`org`, `markdown`, `odt`, `docx`, `pdf`), `--outline`, `--heading`, `--range START:END`, `--max-output-tokens`, `--max-decompressed-bytes` | Extracts structured Org-mode (`.org`) and Markdown (`.md`) heading outlines or targeted subtrees (symmetric with `ax inject`), plus bounded text sections from ODT, DOCX, and PDF documents. |
 
 ### Atomic Structural Mutations & Transactions (Mutating, Rollback-Safe)
 
@@ -193,9 +230,9 @@ Every capability is available both as an `ax` CLI subcommand and as a strongly t
 
 | CLI Subcommand | Key Flags | Summary |
 | :--- | :--- | :--- |
-| `ax serve` | `--mcp` (required) | Runs the FD 1-pure Model Context Protocol (`MCP`) stdio JSON-RPC 2.0 server. |
+| `ax serve` | `--mcp` (required), `--allow-root <DIR>` (repeatable) | Runs the FD 1-pure Model Context Protocol (`MCP`) stdio JSON-RPC 2.0 server with dynamic multi-workspace routing (`WorkspacePool`, MCP roots, per-call `"repo"`, and optional `--allow-root` confinement). |
 
-Every tool subcommand also accepts `--input-json <JSON_OR_DASH>` to supply the exact schema-validated JSON payload (or `-` to read it from `stdin`).
+Every tool subcommand also accepts `--input-json <JSON_OR_DASH>` to supply the exact schema-validated JSON payload (or `-` to read it from `stdin`). In `ax serve --mcp` mode, every tool schema also accepts an optional `"repo"` parameter for dynamic per-call workspace targeting.
 
 ---
 
@@ -227,10 +264,13 @@ Every tool subcommand also accepts `--input-json <JSON_OR_DASH>` to supply the e
 
 ---
 
-## Documentation & Further Reading
+## Documentation, Contributing & Governance
 
 - **[`architecture/ARCHITECTURE.md`](architecture/ARCHITECTURE.md)** — Deep, accessible walkthrough of the 4-layer filtering, graph ranking, causal slicing, KV-prefix packing, and atomic rollback architecture.
-- **[architecture/CHRONICLE.md](architecture/CHRONICLE.md)** — Prose-first engineering chronicle of the architectural trade-offs, lock-free storage design, and monorepo hardening evolution.
+- **[`architecture/CHRONICLE.md`](architecture/CHRONICLE.md)** — Prose-first engineering chronicle of the architectural trade-offs, lock-free storage design, and monorepo hardening evolution.
+- **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — Contributor guide covering core engineering invariants and step-by-step checklists for adding new Tree-sitter language grammars and headless LSP adapters.
+- **[`SECURITY.md`](SECURITY.md)** — Supported versions, hardened confinement boundaries, and dual-channel coordinated vulnerability disclosure policy.
+- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history and `v0.2.0` upgrade notes.
 - **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)** — Deterministically generated license inventory of all 202 third-party crates.
 
 ---

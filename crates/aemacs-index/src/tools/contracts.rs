@@ -233,7 +233,7 @@ pub const ALL_TOOL_DESCRIPTORS: [AxToolDescriptor; 16] = [
         family_id: "#13b",
         wave: DeliveryWave::Wave1,
         annotations: McpToolAnnotations::READ_ONLY,
-        summary: "Extracts bounded text sections from ODT, DOCX, and PDF documents safely.",
+        summary: "Extracts bounded text sections and heading outlines from ODT, DOCX, PDF, Markdown, and Org documents safely.",
     },
 ];
 
@@ -791,7 +791,7 @@ pub struct HashVerificationRecord {
     pub expected_sha256_8: Option<String>,
 }
 
-/// Supported binary document container formats for `inspect_doc`.
+/// Supported binary document container and structured markup formats for `inspect_doc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DocFormat {
@@ -801,19 +801,35 @@ pub enum DocFormat {
     Docx,
     /// Portable Document Format (`.pdf`).
     Pdf,
+    /// `CommonMark` / GitHub-Flavored Markdown (`.md`, `.markdown`).
+    Markdown,
+    /// Emacs Org-mode structured markup (`.org`).
+    Org,
 }
 
-/// Extracted document section or page record emitted by `inspect_doc`.
+/// Extracted document section, heading outline node, or page record emitted by `inspect_doc`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DocSectionRecord {
     /// 1-based page or section index.
     pub index: u32,
     /// Optional section heading or title.
     pub title: Option<String>,
-    /// Extracted plain text content.
+    /// Extracted plain text content (empty when `outline_only` is `true`).
     pub text: String,
-    /// Estimated token count of `text`.
+    /// Estimated token count of this emitted record (`text` or outline header metadata).
     pub tokens: u32,
+    /// Optional 1-based heading depth for structured `.md`/`.org` headings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u32>,
+    /// Optional normalized hierarchical heading path from root heading to this heading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading_path: Option<Vec<String>>,
+    /// Optional 1-based inclusive line span covering this section or full heading subtree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<LineRange>,
+    /// Optional estimated token count of the full heading subtree (populated even in outline mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtree_tokens: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1557,10 +1573,16 @@ pub struct InjectSectionInput {
     /// Content to inject.
     pub content: String,
     /// Optional expected lowercase 8-character `BLAKE3` precondition.
+    #[serde(default)]
     pub expected_blake3_8: Option<String>,
+    /// Optional expected full 64-character hexadecimal `SHA-256` file digest precondition.
+    #[serde(default)]
+    pub expected_file_sha256: Option<String>,
     /// Optional maximum allowed lines modified.
+    #[serde(default)]
     pub max_lines_guard: Option<u32>,
     /// When `true`, preview diff without writing the file.
+    #[serde(default)]
     pub dry_run: Option<bool>,
 }
 
@@ -1717,15 +1739,24 @@ pub struct InspectDocInput {
     /// Workspace-relative document path.
     pub path: String,
     /// Optional explicit document format hint overriding extension detection.
+    #[serde(default)]
     pub format_hint: Option<DocFormat>,
     /// Optional 1-based inclusive page or section range.
     #[serde(default, deserialize_with = "deserialize_opt_strict_line_range")]
     #[schemars(with = "Option<StrictLineRange>")]
     pub page_or_section_range: Option<LineRange>,
     /// Optional output token cap.
+    #[serde(default)]
     pub max_output_tokens: Option<u32>,
     /// Optional zip-bomb decompression byte ceiling.
+    #[serde(default)]
     pub max_decompressed_bytes: Option<u64>,
+    /// When `true`, emit only heading skeleton metadata with empty section bodies.
+    #[serde(default)]
+    pub outline_only: Option<bool>,
+    /// Optional hierarchical heading path (`[root, ..., target]`) for `.md`/`.org` subtree extraction.
+    #[serde(default)]
+    pub heading_path: Option<Vec<String>>,
 }
 
 /// Output schema for `inspect_doc`.
@@ -1733,13 +1764,16 @@ pub struct InspectDocInput {
 pub struct InspectDocOutput {
     /// Normalized workspace-relative path.
     pub path: String,
-    /// Detected document container format.
+    /// Detected document container or markup format.
     pub detected_format: DocFormat,
     /// Lowercase 8-character `BLAKE3` prefix of the document.
     pub blake3_8: String,
+    /// Full lowercase 64-character `SHA-256` digest of raw document bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     /// Whether extractable plain text was found.
     pub has_extractable_text: bool,
-    /// Ordered extracted page or section records.
+    /// Ordered extracted page, heading outline, or section records.
     pub sections: Vec<DocSectionRecord>,
     /// Whether extraction stopped early due to token or range limits.
     pub truncated: bool,
@@ -1752,26 +1786,58 @@ impl InspectDocOutput {
     #[must_use]
     pub fn render_mcp_text(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "=== [INSPECT_DOC: {}] format={:?} blake3_8={} extractable={} truncated={} tokens={} ===",
-            self.path,
-            self.detected_format,
-            self.blake3_8,
-            self.has_extractable_text,
-            self.truncated,
-            self.total_tokens
-        );
-        for sec in &self.sections {
-            let title = sec.title.as_deref().unwrap_or("");
+        if let Some(sha) = self.sha256.as_deref() {
             let _ = writeln!(
                 out,
-                "--- section {} {} [tokens={}] ---",
-                sec.index, title, sec.tokens
+                "=== [INSPECT_DOC: {}] format={:?} blake3_8={} sha256={sha} extractable={} truncated={} tokens={} ===",
+                self.path,
+                self.detected_format,
+                self.blake3_8,
+                self.has_extractable_text,
+                self.truncated,
+                self.total_tokens
             );
-            out.push_str(&sec.text);
-            if !sec.text.ends_with('\n') {
-                out.push('\n');
+        } else {
+            let _ = writeln!(
+                out,
+                "=== [INSPECT_DOC: {}] format={:?} blake3_8={} extractable={} truncated={} tokens={} ===",
+                self.path,
+                self.detected_format,
+                self.blake3_8,
+                self.has_extractable_text,
+                self.truncated,
+                self.total_tokens
+            );
+        }
+        for sec in &self.sections {
+            let mut header = format!("--- section {}", sec.index);
+            if let Some(lvl) = sec.level {
+                let _ = write!(header, " L{lvl}");
+            }
+            if let Some(title) = sec.title.as_deref()
+                && !title.is_empty()
+            {
+                let _ = write!(header, " {title}");
+            }
+            let mut attrs = Vec::with_capacity(4);
+            if let Some(range) = sec.line_range {
+                attrs.push(format!("lines={}..={}", range.start_line, range.end_line));
+            }
+            if let Some(path) = sec.heading_path.as_ref()
+                && !path.is_empty()
+            {
+                attrs.push(format!("path=\"{}\"", path.join(" > ")));
+            }
+            attrs.push(format!("tokens={}", sec.tokens));
+            if let Some(sub_tok) = sec.subtree_tokens {
+                attrs.push(format!("subtree_tokens={sub_tok}"));
+            }
+            let _ = writeln!(out, "{header} [{}] ---", attrs.join(" "));
+            if !sec.text.is_empty() {
+                out.push_str(&sec.text);
+                if !sec.text.ends_with('\n') {
+                    out.push('\n');
+                }
             }
         }
         out

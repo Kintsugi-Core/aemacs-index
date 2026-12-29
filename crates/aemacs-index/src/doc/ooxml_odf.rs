@@ -681,11 +681,11 @@ fn flush_section(
     if *section_started || title.is_some() || !trimmed_body.is_empty() {
         let next_index = u32::try_from(sections.len().saturating_add(1))
             .map_err(|_| malicious("document section count exceeds u32 capacity"))?;
-        sections.push(RawSection {
-            index: next_index,
-            title: title.take(),
-            text: trimmed_body.to_owned(),
-        });
+        sections.push(RawSection::plain(
+            next_index,
+            title.take(),
+            trimmed_body.to_owned(),
+        ));
     }
     *section_started = false;
     body.clear();

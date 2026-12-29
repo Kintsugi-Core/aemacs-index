@@ -343,10 +343,15 @@ mod tests {
         );
         assert!(parsed.trust.sandboxed);
 
-        let ctx = WorkspaceContext::builder(parsed.repo)
-            .with_lsp_trust(parsed.trust.lsp_trust.into())
-            .with_sandboxed(parsed.trust.sandboxed)
-            .build()?;
+        let ctx = WorkspaceContext::builder(
+            parsed
+                .repo
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        )
+        .with_lsp_trust(parsed.trust.lsp_trust.into())
+        .with_sandboxed(parsed.trust.sandboxed)
+        .build()?;
         let registry = AxToolRegistry::default();
 
         let wire_in = format!(

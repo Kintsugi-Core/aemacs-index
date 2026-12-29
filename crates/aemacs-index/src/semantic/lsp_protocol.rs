@@ -6,6 +6,8 @@ use core::fmt::{self, Write as _};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -401,6 +403,15 @@ impl ScopedChildProcess {
             drop(writer);
         }
 
+        #[cfg(unix)]
+        if let Some(pid) = i32::try_from(self.child.id())
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            && rustix::process::getpgid(Some(pid)) == Ok(pid)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -412,11 +423,20 @@ impl Drop for ScopedChildProcess {
     }
 }
 
+struct ReaderFinishGuard(Arc<AtomicBool>);
+
+impl Drop for ReaderFinishGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Deadline-enforced JSON-RPC 2.0 client driving a [`ScopedChildProcess`] via
 /// a bounded reader worker thread and [`mpsc::Receiver::recv_timeout`].
 pub struct LspJsonRpcClient {
     process: ScopedChildProcess,
     rx: Receiver<Result<Value, AxError>>,
+    reader_finished: Arc<AtomicBool>,
     reader_thread: Option<JoinHandle<()>>,
     next_id: u64,
     init_timeout: Duration,
@@ -455,9 +475,12 @@ impl LspJsonRpcClient {
         };
 
         let (tx, rx) = mpsc::sync_channel::<Result<Value, AxError>>(READER_CHANNEL_CAPACITY);
+        let reader_finished = Arc::new(AtomicBool::new(false));
+        let finished_flag = Arc::clone(&reader_finished);
         let reader_thread = thread::Builder::new()
             .name("ax-lsp-reader".to_owned())
             .spawn(move || {
+                let _finish_guard = ReaderFinishGuard(finished_flag);
                 let mut reader = BufReader::with_capacity(65_536, stdout);
                 loop {
                     match read_lsp_frame(&mut reader) {
@@ -481,6 +504,7 @@ impl LspJsonRpcClient {
         Ok(Self {
             process,
             rx,
+            reader_finished,
             reader_thread: Some(reader_thread),
             next_id: 1,
             init_timeout,
@@ -511,7 +535,9 @@ impl LspJsonRpcClient {
             "method": method,
             "params": params
         });
-        self.process.write_message(&msg)
+        self.process
+            .write_message(&msg)
+            .map_err(|err| self.prefer_queued_security_cap_error(err))
     }
 
     /// Sends a JSON-RPC 2.0 request and waits for the matching response up to `timeout`.
@@ -541,7 +567,9 @@ impl LspJsonRpcClient {
             "method": method,
             "params": params
         });
-        self.process.write_message(&request)?;
+        if let Err(write_err) = self.process.write_message(&request) {
+            return Err(self.prefer_queued_security_cap_error(write_err));
+        }
 
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -618,14 +646,31 @@ impl LspJsonRpcClient {
             }
         }
     }
+
+    fn prefer_queued_security_cap_error(&self, fallback_write_err: AxError) -> AxError {
+        while let Ok(queued) = self.rx.recv_timeout(Duration::from_millis(50)) {
+            if let Err(err @ AxError::ResourceLimitOrMaliciousArchive { .. }) = queued {
+                return err;
+            }
+        }
+        fallback_write_err
+    }
 }
 
 impl Drop for LspJsonRpcClient {
     fn drop(&mut self) {
-        // Kill & reap child FIRST so the child's stdout pipe closes immediately and
-        // joining `reader_thread` cannot hang even on an unresponsive server.
+        // Kill & reap child (and its process group when isolated) FIRST so stdout closes
+        // promptly, then wait up to 100 ms before joining or detaching `reader_thread`.
         self.process.shutdown_and_reap();
-        if let Some(handle) = self.reader_thread.take() {
+        for _ in 0..20 {
+            if self.reader_finished.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if self.reader_finished.load(Ordering::Acquire)
+            && let Some(handle) = self.reader_thread.take()
+        {
             let _ = handle.join();
         }
     }
@@ -773,43 +818,48 @@ mod tests {
     #[test]
     fn unresponsive_child_times_out_and_reaps_cleanly_on_drop()
     -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::process::CommandExt as _;
         use std::process::{Command, Stdio};
 
         use super::LspJsonRpcClient;
 
-        let child = Command::new("/bin/sh")
-            .args(["-c", "sleep 30"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
+        for shell_cmd in ["exec sleep 30", "sleep 30"] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", shell_cmd])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let child = cmd.spawn()?;
 
-        let mut client = LspJsonRpcClient::from_child(
-            child,
-            Duration::from_millis(120),
-            Duration::from_millis(120),
-        )?;
+            let mut client = LspJsonRpcClient::from_child(
+                child,
+                Duration::from_millis(120),
+                Duration::from_millis(120),
+            )?;
 
-        let started = Instant::now();
-        let Err(err) = client.send_request("initialize", &json!({}), Duration::from_millis(120))
-        else {
-            return Err("expected hanging child to time out".into());
-        };
-        assert!(
-            err.to_string().contains("timed out"),
-            "expected timeout error, got: {err}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "timeout exceeded expected bound"
-        );
+            let started = Instant::now();
+            let Err(err) =
+                client.send_request("initialize", &json!({}), Duration::from_millis(120))
+            else {
+                return Err("expected hanging child to time out".into());
+            };
+            assert!(
+                err.to_string().contains("timed out"),
+                "expected timeout error, got: {err}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "timeout exceeded expected bound"
+            );
 
-        let drop_start = Instant::now();
-        drop(client);
-        assert!(
-            drop_start.elapsed() < Duration::from_secs(3),
-            "Drop must kill + wait child promptly without hanging"
-        );
+            let drop_start = Instant::now();
+            drop(client);
+            assert!(
+                drop_start.elapsed() < Duration::from_millis(500),
+                "Drop must kill + wait process group promptly (<500ms) for '{shell_cmd}'"
+            );
+        }
         Ok(())
     }
 }

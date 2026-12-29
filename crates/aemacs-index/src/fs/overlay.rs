@@ -52,13 +52,13 @@ impl VirtualOverlay {
 
     /// Returns `true` when no file mutations have been staged.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Returns the number of distinct files staged in this overlay.
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         self.entries.len()
     }
 

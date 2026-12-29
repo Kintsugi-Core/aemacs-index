@@ -1179,29 +1179,32 @@ mod tests {
         assert_eq!(degraded.focal_symbol.name, "settle");
         assert!(degraded.participating_bodies.len() >= 2);
 
-        // 2. Malicious > 32 MiB JSON-RPC frame MUST propagate exit 8 even under Auto + allow_ast_fallback=true.
-        std::fs::write(
-            &failing_ra,
+        // 2. Malicious > 32 MiB JSON-RPC frame MUST propagate exit 8 even under Auto + allow_ast_fallback=true,
+        // both when the server stays open reading stdin AND when it exits immediately causing an EPIPE race.
+        for bomb_script in [
+            "#!/bin/sh\nprintf 'Content-Length: 40000000\\r\\n\\r\\n'\nIFS= read -r _hdr || true\n",
             "#!/bin/sh\nprintf 'Content-Length: 40000000\\r\\n\\r\\n'\n",
-        )?;
-        std::fs::set_permissions(&failing_ra, std::fs::Permissions::from_mode(0o755))?;
+        ] {
+            std::fs::write(&failing_ra, bomb_script)?;
+            std::fs::set_permissions(&failing_ra, std::fs::Permissions::from_mode(0o755))?;
 
-        let Err(cap_err) = execute_code_slice(
-            &ctx,
-            &CodeSliceInput {
-                symbol: "settle".to_owned(),
-                file_hint: Some("src/engine.rs".to_owned()),
-                direction: SliceDirection::Outgoing,
-                max_depth: 2,
-                token_budget: None,
-                backend_preference: Some(BackendKind::Auto),
-                allow_ast_fallback: Some(true),
-            },
-        ) else {
-            return Err("expected oversized LSP frame to fail with exit 8".into());
-        };
-        assert_eq!(cap_err.code(), AxErrorCode::AxErrResourceOrSecurityCap);
-        assert_eq!(cap_err.exit_code(), 8);
+            let Err(cap_err) = execute_code_slice(
+                &ctx,
+                &CodeSliceInput {
+                    symbol: "settle".to_owned(),
+                    file_hint: Some("src/engine.rs".to_owned()),
+                    direction: SliceDirection::Outgoing,
+                    max_depth: 2,
+                    token_budget: None,
+                    backend_preference: Some(BackendKind::Auto),
+                    allow_ast_fallback: Some(true),
+                },
+            ) else {
+                return Err("expected oversized LSP frame to fail with exit 8".into());
+            };
+            assert_eq!(cap_err.code(), AxErrorCode::AxErrResourceOrSecurityCap);
+            assert_eq!(cap_err.exit_code(), 8);
+        }
         Ok(())
     }
 }

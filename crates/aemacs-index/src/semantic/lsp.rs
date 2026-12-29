@@ -524,6 +524,7 @@ impl LspSession {
         {
             use std::os::unix::process::CommandExt as _;
             cmd.arg0(&exe.invoked_name);
+            cmd.process_group(0);
         }
         let child = cmd
             .args(&args)

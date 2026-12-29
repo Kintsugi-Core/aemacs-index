@@ -32,13 +32,14 @@ use aemacs_index::store::{
 };
 use aemacs_index::syntax::{project_skeleton, with_parser};
 use aemacs_index::tools::contracts::{
-    BatchStepSpec, BatchToolsInput, GrepSearchInput, HashTarget, ParseAstInput, ReadCodeSpansInput,
-    ReadCodeSpansOutput, ReadManyFilesInput, RepoSkeletonInput, SpanRequest, SyntaxDiagnostic,
-    VerifyHashesInput,
+    BatchStepSpec, BatchToolsInput, DocFormat, DocMarkupFormat, GrepSearchInput, HashTarget,
+    HeadingAction, InjectSectionInput, InjectionTarget, InspectDocInput, ParseAstInput,
+    ReadCodeSpansInput, ReadCodeSpansOutput, ReadManyFilesInput, RepoSkeletonInput, SpanRequest,
+    SyntaxDiagnostic, VerifyHashesInput,
 };
 use aemacs_index::tools::{
-    BatchToolsTool, GrepSearchTool, ParseAstTool, ReadCodeSpansTool, ReadManyFilesTool,
-    RepoSkeletonTool, VerifyHashesTool,
+    BatchToolsTool, GrepSearchTool, InjectSectionTool, InspectDocTool, ParseAstTool,
+    ReadCodeSpansTool, ReadManyFilesTool, RepoSkeletonTool, VerifyHashesTool,
 };
 use aemacs_index::{
     AxTool, AxToolRegistry, LanguageId, LineRange, RelPath, WorkspaceContext,
@@ -2019,5 +2020,237 @@ fn concurrent_truncation_zero_sigbus_stress_200_iterations() -> TestResult {
     )?;
     assert_eq!(skel.files.len(), 2);
 
+    Ok(())
+}
+
+#[test]
+fn inspect_doc_org_outline_subtree_and_sha256_inject_roundtrip() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let org_src = "\
+#+TITLE: Architecture Plan
+* OPEN [#A] Core Engine [0/7] :rust:engine:
+Overview of the engine.
+#+begin_src org
+* Not a heading inside src
+** IN_PROGRESS Fake Child [1/2] :fake:
+#+end_src
+** IN_PROGRESS [#B] Markup Extractor [2/7] :doc:org:
+Extractor design paragraph.
+*** Leaf Substep
+Leaf details line.
+** TODO Workspace Pool [0/3] :mcp:
+Pool details line.
+* FINISHED Release Checklist [7/7] :release:
+Done items.
+";
+
+    write_rel(tmp.path(), "docs/plan.org", org_src.as_bytes())?;
+    let ctx = WorkspaceContext::open(tmp.path())?;
+
+    let org_outline = InspectDocTool::execute(
+        &ctx,
+        InspectDocInput {
+            path: "docs/plan.org".to_owned(),
+            format_hint: None,
+            page_or_section_range: None,
+            max_output_tokens: None,
+            max_decompressed_bytes: None,
+            outline_only: Some(true),
+            heading_path: None,
+        },
+    )?;
+    assert_eq!(org_outline.detected_format, DocFormat::Org);
+    assert!(org_outline.has_extractable_text);
+    assert_eq!(org_outline.sections.len(), 5);
+    let org_sha = org_outline
+        .sha256
+        .clone()
+        .ok_or("expected sha256 on InspectDocOutput")?;
+    assert_eq!(org_sha.len(), 64);
+    assert_eq!(
+        org_outline.sections[1].heading_path,
+        Some(vec![
+            "Core Engine".to_owned(),
+            "Markup Extractor".to_owned()
+        ])
+    );
+    assert!(org_outline.sections.iter().all(|s| s.text.is_empty()));
+    assert!(
+        org_outline
+            .sections
+            .iter()
+            .all(|s| s.subtree_tokens.is_some_and(|t| t > 0))
+    );
+
+    let target_path = org_outline.sections[1]
+        .heading_path
+        .clone()
+        .ok_or("missing heading_path")?;
+    let org_subtree = InspectDocTool::execute(
+        &ctx,
+        InspectDocInput {
+            path: "docs/plan.org".to_owned(),
+            format_hint: None,
+            page_or_section_range: None,
+            max_output_tokens: None,
+            max_decompressed_bytes: None,
+            outline_only: Some(false),
+            heading_path: Some(target_path.clone()),
+        },
+    )?;
+    assert_eq!(org_subtree.sections.len(), 1);
+    let extracted_text = &org_subtree.sections[0].text;
+    assert!(extracted_text.contains("** IN_PROGRESS [#B] Markup Extractor [2/7] :doc:org:"));
+    assert!(extracted_text.contains("*** Leaf Substep\nLeaf details line.\n"));
+    assert!(!extracted_text.contains("Workspace Pool"));
+
+    assert_org_sha256_inject_roundtrip(&ctx, tmp.path(), target_path, org_sha)?;
+    Ok(())
+}
+
+fn assert_org_sha256_inject_roundtrip(
+    ctx: &WorkspaceContext,
+    root: &Path,
+    target_path: Vec<String>,
+    org_sha: String,
+) -> TestResult {
+    let bad_guard = InjectSectionTool::execute(
+        ctx,
+        InjectSectionInput {
+            path: "docs/plan.org".to_owned(),
+            target: InjectionTarget::Heading {
+                format: DocMarkupFormat::Org,
+                heading_path: target_path.clone(),
+                action: HeadingAction::AppendBody,
+            },
+            content: "Should not apply.".to_owned(),
+            expected_blake3_8: None,
+            expected_file_sha256: Some("0".repeat(64)),
+            max_lines_guard: None,
+            dry_run: Some(false),
+        },
+    );
+    assert!(matches!(
+        bad_guard,
+        Err(AxError::PreconditionOrGuardFailed { .. })
+    ));
+
+    let injected = InjectSectionTool::execute(
+        ctx,
+        InjectSectionInput {
+            path: "docs/plan.org".to_owned(),
+            target: InjectionTarget::Heading {
+                format: DocMarkupFormat::Org,
+                heading_path: target_path,
+                action: HeadingAction::AppendBody,
+            },
+            content: "Appended verification note.".to_owned(),
+            expected_blake3_8: None,
+            expected_file_sha256: Some(org_sha),
+            max_lines_guard: None,
+            dry_run: Some(false),
+        },
+    )?;
+    assert_eq!(injected.injections_applied, 1);
+    let updated_org = fs::read_to_string(root.join("docs/plan.org"))?;
+    assert!(
+        updated_org
+            .contains("Leaf details line.\nAppended verification note.\n** TODO Workspace Pool")
+    );
+    Ok(())
+}
+
+#[test]
+fn inspect_doc_markdown_preamble_fences_and_subtree_errors() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let md_src = "\
+---
+title: System Spec
+---
+
+# Architecture
+Top-level intro.
+```markdown
+# Not a heading
+## Also not a heading
+```
+## Subtree Target ##
+Target body line 1.
+~~~
+### Fake tilde heading
+~~~
+### Nested Leaf
+Nested leaf body.
+## Sibling Section
+Sibling body.
+";
+    write_rel(tmp.path(), "docs/spec.md", md_src.as_bytes())?;
+    let ctx = WorkspaceContext::open(tmp.path())?;
+
+    let md_full = InspectDocTool::execute(
+        &ctx,
+        InspectDocInput {
+            path: "docs/spec.md".to_owned(),
+            format_hint: None,
+            page_or_section_range: None,
+            max_output_tokens: None,
+            max_decompressed_bytes: None,
+            outline_only: None,
+            heading_path: None,
+        },
+    )?;
+    assert_eq!(md_full.detected_format, DocFormat::Markdown);
+    assert_eq!(md_full.sections.len(), 5);
+    assert_eq!(md_full.sections[0].title, None);
+    assert!(md_full.sections[0].text.contains("title: System Spec"));
+
+    let md_sub = InspectDocTool::execute(
+        &ctx,
+        InspectDocInput {
+            path: "docs/spec.md".to_owned(),
+            format_hint: None,
+            page_or_section_range: None,
+            max_output_tokens: None,
+            max_decompressed_bytes: None,
+            outline_only: None,
+            heading_path: Some(vec!["Architecture".to_owned(), "Subtree Target".to_owned()]),
+        },
+    )?;
+    assert_eq!(md_sub.sections.len(), 1);
+    assert!(md_sub.sections[0].text.contains("### Fake tilde heading"));
+    assert!(
+        md_sub.sections[0]
+            .text
+            .contains("### Nested Leaf\nNested leaf body.\n")
+    );
+    assert!(!md_sub.sections[0].text.contains("Sibling Section"));
+
+    let empty_seg = InspectDocTool::execute(
+        &ctx,
+        InspectDocInput {
+            path: "docs/spec.md".to_owned(),
+            format_hint: None,
+            page_or_section_range: None,
+            max_output_tokens: None,
+            max_decompressed_bytes: None,
+            outline_only: None,
+            heading_path: Some(vec![String::new()]),
+        },
+    );
+    assert_eq!(empty_seg.err().map(|e| e.exit_code()), Some(2));
+
+    let missing_seg = InspectDocTool::execute(
+        &ctx,
+        InspectDocInput {
+            path: "docs/spec.md".to_owned(),
+            format_hint: None,
+            page_or_section_range: None,
+            max_output_tokens: None,
+            max_decompressed_bytes: None,
+            outline_only: None,
+            heading_path: Some(vec!["Architecture".to_owned(), "Ghost".to_owned()]),
+        },
+    );
+    assert_eq!(missing_seg.err().map(|e| e.exit_code()), Some(6));
     Ok(())
 }

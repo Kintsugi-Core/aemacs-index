@@ -6,6 +6,10 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Standalone CLI and stdio JSON-RPC MCP server (`ax`) for the aemacs-index engine."
+readme = "../../README.md"
+keywords = ["mcp", "cli", "code-search", "tree-sitter", "ast"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [".aemacs-index/**", "build/**"]
 
 [[bin]]
 name = "ax"
@@ -15,7 +19,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-aemacs-index = { version = "0.1.0", path = "../aemacs-index" }
+aemacs-index = { version = "0.2.0", path = "../aemacs-index" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

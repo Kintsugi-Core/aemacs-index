@@ -54,11 +54,11 @@ pub(super) fn extract_pdf(
             &mut remaining_budget,
             &mut charged_to_unicode,
         )?;
-        sections.push(RawSection {
-            index: page_num,
-            title: Some(format!("Page {page_num}")),
+        sections.push(RawSection::plain(
+            page_num,
+            Some(format!("Page {page_num}")),
             text,
-        });
+        ));
     }
 
     Ok(sections)

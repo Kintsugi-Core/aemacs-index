@@ -1,7 +1,7 @@
 //! Command-line argument parsing (`clap`) and deterministic subcommand dispatch for `ax`.
 
 use std::io::{self, Read as _, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use aemacs_index::pack::recipe::ReadRecipe;
@@ -36,9 +36,10 @@ use crate::mcp::{self, serialize_ax_error_json};
     about = "Deterministic code-intelligence CLI and FD 1-pure MCP server for aemacs-index"
 )]
 pub(crate) struct Cli {
-    /// Target repository workspace root directory.
-    #[arg(long, global = true, default_value = ".")]
-    pub(crate) repo: PathBuf,
+    /// Target repository workspace root directory (defaults to `.` for one-shot commands;
+    /// optional session default root for `ax serve --mcp`).
+    #[arg(long, global = true)]
+    pub(crate) repo: Option<PathBuf>,
 
     /// Emit structured JSON output on FD 1 (stdout).
     #[arg(long, global = true, default_value_t = false)]
@@ -233,6 +234,11 @@ pub(crate) enum CliDocFormat {
     Docx,
     /// Portable Document Format.
     Pdf,
+    /// CommonMark / GitHub-Flavored Markdown.
+    #[value(alias = "md")]
+    Markdown,
+    /// Emacs Org-mode structured markup.
+    Org,
 }
 
 impl From<CliDocFormat> for DocFormat {
@@ -241,6 +247,8 @@ impl From<CliDocFormat> for DocFormat {
             CliDocFormat::Odt => Self::Odt,
             CliDocFormat::Docx => Self::Docx,
             CliDocFormat::Pdf => Self::Pdf,
+            CliDocFormat::Markdown => Self::Markdown,
+            CliDocFormat::Org => Self::Org,
         }
     }
 }
@@ -634,6 +642,9 @@ pub(crate) struct InjectArgs {
     /// Optional expected lowercase 8-character BLAKE3 guard.
     #[arg(long)]
     pub(crate) expected_blake3: Option<String>,
+    /// Optional expected full 64-character hexadecimal SHA-256 file digest guard.
+    #[arg(long, visible_alias = "expected-sha256")]
+    pub(crate) expected_file_sha256: Option<String>,
     /// Optional maximum allowed lines modified.
     #[arg(long)]
     pub(crate) max_lines_guard: Option<u32>,
@@ -672,11 +683,17 @@ pub(crate) struct VerifyArgs {
 /// Arguments for `ax inspect-doc`.
 #[derive(Debug, Args)]
 pub(crate) struct InspectDocArgs {
-    /// Workspace-relative document path (`.odt`, `.docx`, `.pdf`).
+    /// Workspace-relative document path (`.odt`, `.docx`, `.pdf`, `.md`, `.org`).
     pub(crate) path: Option<String>,
     /// Optional explicit document format hint.
     #[arg(long, value_enum)]
     pub(crate) format: Option<CliDocFormat>,
+    /// Emit heading skeleton outline metadata only without section bodies (`.md`, `.org`).
+    #[arg(long, default_value_t = false)]
+    pub(crate) outline: bool,
+    /// Hierarchical heading path segment(s) from root to target subtree (repeatable, `.md`/`.org`).
+    #[arg(long = "heading")]
+    pub(crate) heading_path: Vec<String>,
     /// Optional 1-based inclusive page or section range (`START:END`).
     #[arg(long, value_parser = parse_line_range)]
     pub(crate) range: Option<LineRange>,
@@ -692,11 +709,14 @@ pub(crate) struct InspectDocArgs {
 }
 
 /// Arguments for `ax serve`.
-#[derive(Debug, Clone, Copy, Args)]
+#[derive(Debug, Clone, Args)]
 pub(crate) struct ServeArgs {
     /// Start the FD 1-pure stdio MCP JSON-RPC 2.0 server.
     #[arg(long, default_value_t = false)]
     pub(crate) mcp: bool,
+    /// Restrict dynamic MCP workspace resolution to directories inside these root(s) (repeatable).
+    #[arg(long = "allow-root")]
+    pub(crate) allow_roots: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -718,7 +738,7 @@ fn resolve_effective_trust(lsp_trust: CliLspTrust, sandboxed: bool) -> LspTrustM
 /// the deterministic process exit code.
 #[must_use]
 pub(crate) fn run(cli: Cli) -> i32 {
-    if let Commands::Serve(serve_args) = cli.command {
+    if let Commands::Serve(ref serve_args) = cli.command {
         let json_mode = cli.json;
         let effective_trust = resolve_effective_trust(cli.trust.lsp_trust, cli.trust.sandboxed);
         return match run_serve(cli.repo, serve_args, effective_trust, cli.trust.sandboxed) {
@@ -754,8 +774,8 @@ pub(crate) fn run_with_io<W1: Write, W2: Write>(cli: Cli, stdout: &mut W1, stder
 }
 
 fn run_serve(
-    repo: PathBuf,
-    serve_args: ServeArgs,
+    repo: Option<PathBuf>,
+    serve_args: &ServeArgs,
     lsp_trust: LspTrustMode,
     sandboxed: bool,
 ) -> Result<(), AxError> {
@@ -765,12 +785,9 @@ fn run_serve(
         });
     }
     mcp::install_stderr_panic_hook();
-    let ctx = WorkspaceContext::builder(repo)
-        .with_lsp_trust(lsp_trust)
-        .with_sandboxed(sandboxed)
-        .build()?;
+    let pool = mcp::WorkspacePool::new(repo, &serve_args.allow_roots, lsp_trust, sandboxed)?;
     let registry = AxToolRegistry::wave3();
-    mcp::serve_mcp_stdio(&ctx, &registry)
+    mcp::serve_mcp_pool_stdio(&pool, &registry)
 }
 
 fn execute_cli_to_writers<W1: Write, W2: Write>(
@@ -786,7 +803,8 @@ fn execute_cli_to_writers<W1: Write, W2: Write>(
 
     let open_start = Instant::now();
     let effective_trust = resolve_effective_trust(cli.trust.lsp_trust, cli.trust.sandboxed);
-    let ctx = WorkspaceContext::builder(&cli.repo)
+    let repo_path = cli.repo.as_deref().unwrap_or_else(|| Path::new("."));
+    let ctx = WorkspaceContext::builder(repo_path)
         .with_lsp_trust(effective_trust)
         .with_sandboxed(cli.trust.sandboxed)
         .build()?;
@@ -1415,6 +1433,7 @@ fn build_inject_input(args: InjectArgs) -> Result<InjectSectionInput, AxError> {
         target,
         content,
         expected_blake3_8: args.expected_blake3,
+        expected_file_sha256: args.expected_file_sha256,
         max_lines_guard: args.max_lines_guard,
         dry_run: args.dry_run.then_some(true),
     })
@@ -1473,6 +1492,8 @@ fn build_inspect_doc_input(args: InspectDocArgs) -> Result<InspectDocInput, AxEr
         page_or_section_range: args.range,
         max_output_tokens: args.max_output_tokens,
         max_decompressed_bytes: args.max_decompressed_bytes,
+        outline_only: args.outline.then_some(true),
+        heading_path: (!args.heading_path.is_empty()).then_some(args.heading_path),
     })
 }
 

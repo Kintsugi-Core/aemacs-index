@@ -1,14 +1,18 @@
-//! Pure-Rust bounded document extraction (`.odt`, `.docx`, `.pdf`) without `mmap`,
+//! Pure-Rust bounded document extraction (`.odt`, `.docx`, `.pdf`, `.md`, `.org`) without `mmap`,
 //! external processes, `XXE`/`DTD` expansion, or async runtimes.
 
+pub mod markup;
 mod ooxml_odf;
 mod pdf;
 
+use std::fmt::Write as _;
 use std::path::Path;
+
+use sha2::{Digest as _, Sha256};
 
 use crate::error::AxError;
 use crate::token::estimate_tokens;
-use crate::tools::contracts::{DocFormat, DocSectionRecord, InspectDocOutput};
+use crate::tools::contracts::{DocFormat, DocMarkupFormat, DocSectionRecord, InspectDocOutput};
 use crate::types::LineRange;
 
 /// Default maximum raw and cumulative decompressed byte budget (`32 MiB`).
@@ -35,6 +39,28 @@ pub(crate) struct RawSection {
     pub(crate) index: u32,
     pub(crate) title: Option<String>,
     pub(crate) text: String,
+    pub(crate) level: Option<u32>,
+    pub(crate) heading_path: Option<Vec<String>>,
+    pub(crate) line_range: Option<LineRange>,
+    pub(crate) subtree_tokens: Option<u32>,
+    pub(crate) token_override: Option<u32>,
+    pub(crate) has_content: bool,
+}
+
+impl RawSection {
+    pub(crate) const fn plain(index: u32, title: Option<String>, text: String) -> Self {
+        Self {
+            index,
+            title,
+            text,
+            level: None,
+            heading_path: None,
+            line_range: None,
+            subtree_tokens: None,
+            token_override: None,
+            has_content: false,
+        }
+    }
 }
 
 /// Computes the effective byte ceiling: `min(caller_cap.unwrap_or(32 MiB), 64 MiB)`.
@@ -51,6 +77,17 @@ pub fn blake3_8(bytes: &[u8]) -> String {
     let hex = blake3::hash(bytes).to_hex();
     let hex_str = hex.as_str();
     hex_str.get(..8).unwrap_or(hex_str).to_owned()
+}
+
+/// Computes the full lowercase 64-character `SHA-256` hex digest of `bytes`.
+#[must_use]
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest.as_slice() {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 /// Detects the supported document format from an explicit hint, file extension, or magic bytes.
@@ -74,6 +111,12 @@ pub fn detect_format(
         if ext.eq_ignore_ascii_case("pdf") {
             return Some(DocFormat::Pdf);
         }
+        if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") {
+            return Some(DocFormat::Markdown);
+        }
+        if ext.eq_ignore_ascii_case("org") {
+            return Some(DocFormat::Org);
+        }
     }
 
     if raw_bytes.starts_with(b"%PDF-") {
@@ -83,7 +126,8 @@ pub fn detect_format(
     None
 }
 
-/// Extracts bounded, token-counted plain text from an in-memory `.odt`, `.docx`, or `.pdf`.
+/// Extracts bounded, token-counted plain text from an in-memory `.odt`, `.docx`, `.pdf`,
+/// `.md`, or `.org` document.
 ///
 /// # Errors
 ///
@@ -101,6 +145,42 @@ pub fn inspect_doc_bytes(
     max_output_tokens: Option<u32>,
     max_decompressed_bytes: Option<u64>,
 ) -> Result<InspectDocOutput, AxError> {
+    inspect_doc_bytes_with_options(
+        path,
+        raw_bytes,
+        format_hint,
+        page_or_section_range,
+        max_output_tokens,
+        max_decompressed_bytes,
+        None,
+        None,
+    )
+}
+
+/// Extracts bounded, token-counted sections, heading outlines, or targeted subtrees from an
+/// in-memory `.odt`, `.docx`, `.pdf`, `.md`, or `.org` document.
+///
+/// # Errors
+///
+/// - Returns [`AxError::SchemaOrUsageValidation`] (`exit 2`) if the format cannot be determined,
+///   if `heading_path` is empty or contains blank segments, or if `heading_path` is used with a
+///   non-markup binary container format.
+/// - Returns [`AxError::TargetNotFound`] (`exit 6`) if `heading_path` cannot be uniquely resolved.
+/// - Returns [`AxError::PreconditionOrGuardFailed`] (`exit 4`) if `.md`/`.org` bytes contain `NUL`
+///   or invalid `UTF-8`.
+/// - Returns [`AxError::ResourceLimitOrMaliciousArchive`] (`exit 8`) if byte, archive, XML, or PDF
+///   safety ceilings are breached.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_doc_bytes_with_options(
+    path: &str,
+    raw_bytes: &[u8],
+    format_hint: Option<DocFormat>,
+    page_or_section_range: Option<LineRange>,
+    max_output_tokens: Option<u32>,
+    max_decompressed_bytes: Option<u64>,
+    outline_only: Option<bool>,
+    heading_path: Option<&[String]>,
+) -> Result<InspectDocOutput, AxError> {
     let effective_cap = effective_max_bytes(max_decompressed_bytes);
     let raw_len =
         u64::try_from(raw_bytes.len()).map_err(|_| AxError::ResourceLimitOrMaliciousArchive {
@@ -114,28 +194,76 @@ pub fn inspect_doc_bytes(
         });
     }
 
+    if let Some(hp) = heading_path {
+        markup::validate_heading_path_query(hp)?;
+    }
+
     let detected_format = detect_format(path, format_hint, raw_bytes).ok_or_else(|| {
         AxError::SchemaOrUsageValidation {
             message: format!(
                 "unable to determine document format for '{path}'; \
-                 expected .odt, .docx, or .pdf or an explicit format_hint"
+                 expected .odt, .docx, .pdf, .md, or .org or an explicit format_hint"
             ),
         }
     })?;
 
-    let raw_sections = match detected_format {
-        DocFormat::Odt => ooxml_odf::extract_odt(raw_bytes, effective_cap)?,
-        DocFormat::Docx => ooxml_odf::extract_docx(raw_bytes, effective_cap)?,
-        DocFormat::Pdf => pdf::extract_pdf(raw_bytes, effective_cap)?,
+    let (raw_sections, fallback_has_text) = match detected_format {
+        DocFormat::Odt | DocFormat::Docx | DocFormat::Pdf => {
+            if heading_path.is_some() {
+                return Err(AxError::SchemaOrUsageValidation {
+                    message: format!(
+                        "heading_path subtree extraction is only supported for Markdown (.md) and Org (.org) documents, got {detected_format:?}"
+                    ),
+                });
+            }
+            let mut extracted = match detected_format {
+                DocFormat::Odt => ooxml_odf::extract_odt(raw_bytes, effective_cap)?,
+                DocFormat::Docx => ooxml_odf::extract_docx(raw_bytes, effective_cap)?,
+                DocFormat::Pdf => pdf::extract_pdf(raw_bytes, effective_cap)?,
+                DocFormat::Markdown | DocFormat::Org => Vec::new(),
+            };
+            if outline_only == Some(true) {
+                for sec in &mut extracted {
+                    let body_non_empty = !sec.text.trim().is_empty();
+                    let sub_tok = estimate_tokens(&sec.text);
+                    let meta_tok = sec
+                        .title
+                        .as_deref()
+                        .map_or(1, |t| estimate_tokens(t).max(1));
+                    sec.has_content = body_non_empty;
+                    sec.subtree_tokens = Some(sub_tok);
+                    sec.token_override = Some(meta_tok);
+                    sec.text.clear();
+                }
+            }
+            (extracted, false)
+        }
+        DocFormat::Markdown => markup::extract_markup_sections(
+            path,
+            raw_bytes,
+            DocMarkupFormat::Markdown,
+            outline_only,
+            heading_path,
+        )?,
+        DocFormat::Org => markup::extract_markup_sections(
+            path,
+            raw_bytes,
+            DocMarkupFormat::Org,
+            outline_only,
+            heading_path,
+        )?,
     };
 
-    let (sections, has_extractable_text, truncated, total_tokens) =
+    let (sections, range_has_text, truncated, total_tokens) =
         apply_range_and_token_budget(raw_sections, page_or_section_range, max_output_tokens);
+    let has_extractable_text = range_has_text
+        || (sections.is_empty() && page_or_section_range.is_none() && fallback_has_text);
 
     Ok(InspectDocOutput {
         path: path.to_owned(),
         detected_format,
         blake3_8: blake3_8(raw_bytes),
+        sha256: Some(sha256_hex(raw_bytes)),
         has_extractable_text,
         sections,
         truncated,
@@ -165,13 +293,17 @@ pub(crate) fn apply_range_and_token_budget(
         in_range.push(sec);
     }
 
-    let has_extractable_text = in_range.iter().any(|sec| !sec.text.trim().is_empty());
+    let has_extractable_text = in_range
+        .iter()
+        .any(|sec| sec.has_content || !sec.text.trim().is_empty());
 
     let mut emitted: Vec<DocSectionRecord> = Vec::new();
     let mut total_tokens = 0_u32;
 
     for sec in in_range {
-        let tokens = estimate_tokens(&sec.text);
+        let tokens = sec
+            .token_override
+            .unwrap_or_else(|| estimate_tokens(&sec.text));
 
         if let Some(budget) = max_output_tokens {
             if total_tokens.saturating_add(tokens) <= budget {
@@ -181,8 +313,12 @@ pub(crate) fn apply_range_and_token_budget(
                     title: sec.title,
                     text: sec.text,
                     tokens,
+                    level: sec.level,
+                    heading_path: sec.heading_path,
+                    line_range: sec.line_range,
+                    subtree_tokens: sec.subtree_tokens,
                 });
-            } else if total_tokens < budget {
+            } else if total_tokens < budget && sec.token_override.is_none() {
                 let remaining = budget.saturating_sub(total_tokens);
                 let clipped = truncate_text_to_token_budget(&sec.text, remaining);
                 let clipped_tokens = estimate_tokens(&clipped);
@@ -193,6 +329,10 @@ pub(crate) fn apply_range_and_token_budget(
                         title: sec.title,
                         text: clipped,
                         tokens: clipped_tokens,
+                        level: sec.level,
+                        heading_path: sec.heading_path,
+                        line_range: sec.line_range,
+                        subtree_tokens: sec.subtree_tokens,
                     });
                 }
                 truncated = true;
@@ -208,6 +348,10 @@ pub(crate) fn apply_range_and_token_budget(
                 title: sec.title,
                 text: sec.text,
                 tokens,
+                level: sec.level,
+                heading_path: sec.heading_path,
+                line_range: sec.line_range,
+                subtree_tokens: sec.subtree_tokens,
             });
         }
     }
@@ -278,6 +422,15 @@ mod tests {
         assert_eq!(detect_format("spec.docx", None, b""), Some(DocFormat::Docx));
         assert_eq!(detect_format("spec.pdf", None, b""), Some(DocFormat::Pdf));
         assert_eq!(
+            detect_format("README.md", None, b""),
+            Some(DocFormat::Markdown)
+        );
+        assert_eq!(
+            detect_format("guide.MARKDOWN", None, b""),
+            Some(DocFormat::Markdown)
+        );
+        assert_eq!(detect_format("plan.ORG", None, b""), Some(DocFormat::Org));
+        assert_eq!(
             detect_format("noext", None, b"%PDF-1.7\n"),
             Some(DocFormat::Pdf)
         );
@@ -300,21 +453,9 @@ mod tests {
     #[test]
     fn range_and_token_truncation_preserve_utf8_boundaries() -> Result<(), AxError> {
         let sections = vec![
-            RawSection {
-                index: 1,
-                title: Some("Intro".to_owned()),
-                text: "alpha beta gamma".to_owned(),
-            },
-            RawSection {
-                index: 2,
-                title: Some("Body".to_owned()),
-                text: "日本語テスト文字列".to_owned(),
-            },
-            RawSection {
-                index: 3,
-                title: Some("End".to_owned()),
-                text: "omega".to_owned(),
-            },
+            RawSection::plain(1, Some("Intro".to_owned()), "alpha beta gamma".to_owned()),
+            RawSection::plain(2, Some("Body".to_owned()), "日本語テスト文字列".to_owned()),
+            RawSection::plain(3, Some("End".to_owned()), "omega".to_owned()),
         ];
 
         let range = LineRange::new(2, 2)?;

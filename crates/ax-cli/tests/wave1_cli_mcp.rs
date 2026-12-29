@@ -567,3 +567,181 @@ fn mcp_content_length_framing_fd1_purity() -> TestResult {
 
     Ok(())
 }
+
+#[test]
+fn cli_inspect_doc_org_outline_and_heading_subtree() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    write_rel(
+        tmp.path(),
+        "docs/spec.org",
+        b"* OPEN [#A] Wave Plan [1/4] :arch:\n#+begin_src org\n* Fake Heading\n#+end_src\n** IN_PROGRESS Subtask [0/2] :core:\nOriginal subtask body.\n** DONE Peer [2/2]\nPeer body.\n",
+    )?;
+    let root_arg = tmp.path().to_string_lossy().into_owned();
+
+    let outline_out = run_ax_with_stdin(
+        &[
+            "--repo",
+            &root_arg,
+            "--json",
+            "inspect-doc",
+            "docs/spec.org",
+            "--outline",
+        ],
+        b"",
+    )?;
+    assert_eq!(outline_out.status.code(), Some(0));
+    let outline_json: Value = serde_json::from_slice(&outline_out.stdout)?;
+    assert_eq!(outline_json["detected_format"], json!("org"));
+    let sha256 = outline_json["sha256"]
+        .as_str()
+        .ok_or("expected sha256 string")?;
+    assert_eq!(sha256.len(), 64);
+    assert_eq!(
+        outline_json.pointer("/sections/1/heading_path"),
+        Some(&json!(["Wave Plan", "Subtask"]))
+    );
+    assert_eq!(outline_json.pointer("/sections/1/text"), Some(&json!("")));
+
+    let subtree_out = run_ax_with_stdin(
+        &[
+            "--repo",
+            &root_arg,
+            "--json",
+            "inspect-doc",
+            "docs/spec.org",
+            "--heading",
+            "Wave Plan",
+            "--heading",
+            "Subtask",
+        ],
+        b"",
+    )?;
+    assert_eq!(subtree_out.status.code(), Some(0));
+    let subtree_json: Value = serde_json::from_slice(&subtree_out.stdout)?;
+    assert!(
+        subtree_json
+            .pointer("/sections/0/text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("Original subtask body.") && !t.contains("Peer body."))
+    );
+
+    let inject_out = run_ax_with_stdin(
+        &[
+            "--repo",
+            &root_arg,
+            "inject",
+            "docs/spec.org",
+            "--format",
+            "org",
+            "--heading",
+            "Wave Plan",
+            "--heading",
+            "Subtask",
+            "--action",
+            "replace-body",
+            "--content",
+            "CLI updated body.",
+            "--expected-file-sha256",
+            sha256,
+        ],
+        b"",
+    )?;
+    assert_eq!(inject_out.status.code(), Some(0));
+    assert!(
+        fs::read_to_string(tmp.path().join("docs/spec.org"))?
+            .contains("CLI updated body.\n** DONE Peer")
+    );
+    Ok(())
+}
+
+#[test]
+fn mcp_multi_repo_without_repo_flag_and_allow_root_confinement() -> TestResult {
+    let sandbox = tempfile::tempdir()?;
+    let allowed = sandbox.path().join("allowed");
+    let alpha_ws = allowed.join("alpha");
+    let beta_ws = allowed.join("beta");
+    let outside = sandbox.path().join("outside");
+    fs::create_dir_all(&outside)?;
+
+    let org_bytes = b"* OPEN [#A] Wave Plan [1/4] :arch:\n** IN_PROGRESS Subtask [0/2] :core:\nOriginal subtask body.\n** DONE Peer [2/2]\nPeer body.\n";
+    write_rel(&alpha_ws, "docs/spec.org", org_bytes)?;
+    write_rel(
+        &beta_ws,
+        "docs/guide.md",
+        b"# Guide\n```md\n# Ignored\n```\n## Installation\nRun cargo build.\n",
+    )?;
+
+    let alpha_root = alpha_ws.to_string_lossy().into_owned();
+    let beta_root = beta_ws.to_string_lossy().into_owned();
+    let allowed_str = allowed.to_string_lossy().into_owned();
+    let outside_str = outside.to_string_lossy().into_owned();
+    let sha256 = aemacs_index::doc::sha256_hex(org_bytes);
+
+    let mcp_messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-11-25" } }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "inject_section",
+                "arguments": {
+                    "repo": alpha_root,
+                    "path": "docs/spec.org",
+                    "target": { "heading": { "format": "org", "heading_path": ["Wave Plan", "Subtask"], "action": "replace_body" } },
+                    "content": "Updated via multi-repo MCP!",
+                    "expected_file_sha256": sha256
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "inspect_doc",
+                "arguments": { "repo": beta_root, "path": "docs/guide.md", "heading_path": ["Guide", "Installation"] }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "list_files", "arguments": { "repo": outside_str } }
+        }),
+    ];
+
+    let responses = run_ndjson_mcp_subprocess(&allowed_str, &mcp_messages)?;
+    assert_eq!(responses.len(), 4);
+    assert_eq!(responses[1]["result"]["isError"], json!(false));
+    assert!(
+        fs::read_to_string(alpha_ws.join("docs/spec.org"))?
+            .contains("Updated via multi-repo MCP!\n** DONE Peer")
+    );
+    assert!(
+        responses[2]
+            .pointer("/result/structuredContent/sections/0/text")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.contains("Run cargo build."))
+    );
+    assert_eq!(responses[3]["result"]["isError"], json!(true));
+    let denied_payload: Value = serde_json::from_str(
+        responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing confinement text")?,
+    )?;
+    assert_eq!(denied_payload["code"], json!("AX_ERR_CONFINEMENT"));
+    Ok(())
+}
+
+fn run_ndjson_mcp_subprocess(allowed_root: &str, messages: &[Value]) -> TestResult<Vec<Value>> {
+    let mut stdin_buf = Vec::new();
+    for msg in messages {
+        serde_json::to_writer(&mut stdin_buf, msg)?;
+        stdin_buf.push(b'\n');
+    }
+    let mcp_out = run_ax_with_stdin(
+        &["serve", "--mcp", "--allow-root", allowed_root],
+        &stdin_buf,
+    )?;
+    assert_eq!(mcp_out.status.code(), Some(0));
+    let responses = String::from_utf8(mcp_out.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(responses)
+}
