@@ -893,10 +893,21 @@ impl RepoMapOutput {
             out.push('\n');
         }
         if !self.read_recipes.is_empty() && !self.zone_b_text.contains("[READ_RECIPE]") {
+            const MAX_MCP_PREVIEW_RECIPES: usize = 16;
             out.push_str("=== [READ_RECIPES] ===\n");
-            for recipe in &self.read_recipes {
+            for recipe in self.read_recipes.iter().take(MAX_MCP_PREVIEW_RECIPES) {
                 out.push_str(recipe);
                 out.push('\n');
+            }
+            if self.read_recipes.len() > MAX_MCP_PREVIEW_RECIPES {
+                let omitted = self
+                    .read_recipes
+                    .len()
+                    .saturating_sub(MAX_MCP_PREVIEW_RECIPES);
+                let _ = writeln!(
+                    out,
+                    "# ... (+{omitted} further deferred symbols omitted to honor token_budget; query via repo_skeleton or code_slice)"
+                );
             }
         }
         let _ = writeln!(
@@ -1047,9 +1058,17 @@ impl CodeSliceOutput {
                 stub.name, stub.path, stub.range, stub.signature
             );
         }
-        for recipe in &self.folded_recipes {
+        let max_folded_recipes = 16_usize;
+        for recipe in self.folded_recipes.iter().take(max_folded_recipes) {
             out.push_str(recipe);
             out.push('\n');
+        }
+        if self.folded_recipes.len() > max_folded_recipes {
+            let omitted = self.folded_recipes.len().saturating_sub(max_folded_recipes);
+            let _ = writeln!(
+                out,
+                "# ... (+{omitted} further folded recipes omitted; pass --token-budget <N> or --json for full list)"
+            );
         }
         out
     }
@@ -1810,6 +1829,22 @@ impl InspectDocOutput {
             );
         }
         for sec in &self.sections {
+            if sec.text.is_empty()
+                && let Some(lvl) = sec.level
+            {
+                let depth_indent = usize::try_from(lvl.saturating_sub(1)).unwrap_or(0).min(8);
+                let indent = "  ".repeat(depth_indent);
+                let title = sec.title.as_deref().unwrap_or("");
+                let range_str = sec.line_range.map_or_else(String::new, |r| {
+                    format!("lines={}..={} ", r.start_line, r.end_line)
+                });
+                let sub_str = sec
+                    .subtree_tokens
+                    .map_or_else(String::new, |t| format!("subtree_tokens={t}"));
+                let _ = writeln!(out, "{indent}L{lvl} [{range_str}{sub_str}] {title}");
+                continue;
+            }
+
             let mut header = format!("--- section {}", sec.index);
             if let Some(lvl) = sec.level {
                 let _ = write!(header, " L{lvl}");
@@ -1823,7 +1858,8 @@ impl InspectDocOutput {
             if let Some(range) = sec.line_range {
                 attrs.push(format!("lines={}..={}", range.start_line, range.end_line));
             }
-            if let Some(path) = sec.heading_path.as_ref()
+            if self.sections.len() <= 3
+                && let Some(path) = sec.heading_path.as_ref()
                 && !path.is_empty()
             {
                 attrs.push(format!("path=\"{}\"", path.join(" > ")));

@@ -29,6 +29,10 @@ pub const CODE_SLICE_MIN_DEPTH: u8 = 1;
 /// Maximum permitted causal slice traversal depth.
 pub const CODE_SLICE_MAX_DEPTH: u8 = 6;
 
+/// Default causal slice token budget (`3,500` tokens) keeping MCP responses crisp and inline
+/// when the caller omits `token_budget`.
+pub const CODE_SLICE_DEFAULT_TOKEN_BUDGET: u32 = 3_500;
+
 /// Executes `code_slice` (`#3`) against `ctx`, returning a bounded causal subgraph
 /// centered on `input.symbol` with explicit provenance tracking.
 ///
@@ -323,7 +327,8 @@ fn slice_with_semantic_backend(
         blake3_8: focal_blake3_8,
     };
 
-    let packed = pack_slice_budget(body_candidates, stub_candidates, input.token_budget);
+    let effective_budget = input.token_budget.or(Some(CODE_SLICE_DEFAULT_TOKEN_BUDGET));
+    let packed = pack_slice_budget(body_candidates, stub_candidates, effective_budget);
 
     Ok(CodeSliceOutput {
         focal_symbol: focal_summary,
@@ -430,7 +435,8 @@ fn slice_with_ast_fallback(
         blake3_8: focal_rec.blake3_8,
     };
 
-    let packed = pack_slice_budget(body_candidates, stub_candidates, input.token_budget);
+    let effective_budget = input.token_budget.or(Some(CODE_SLICE_DEFAULT_TOKEN_BUDGET));
+    let packed = pack_slice_budget(body_candidates, stub_candidates, effective_budget);
 
     Ok(CodeSliceOutput {
         focal_symbol: focal_summary,
@@ -479,11 +485,22 @@ fn traverse_ast_subgraph(
     let mut edge_dedup: BTreeSet<(NodeId, NodeId, u8)> = BTreeSet::new();
     let mut call_edges: Vec<CausalEdge> = Vec::new();
 
+    let focal_is_callable = snapshot
+        .symbol(focal_id)
+        .is_some_and(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method));
+
     while let Some((node, depth)) = queue.pop_front() {
         if depth >= max_depth {
             continue;
         }
         let next_depth = depth.saturating_add(1);
+        let node_is_non_focal_type = node != focal_id
+            && snapshot
+                .symbol(node)
+                .is_some_and(|s| !matches!(s.kind, SymbolKind::Function | SymbolKind::Method));
+        if node_is_non_focal_type {
+            continue;
+        }
 
         if matches!(direction, SliceDirection::Outgoing | SliceDirection::Both)
             && let Some(neighbors) = outgoing.get(&node)
@@ -500,7 +517,15 @@ fn traverse_ast_subgraph(
                 if let std::collections::btree_map::Entry::Vacant(entry) = visited_dist.entry(to_id)
                 {
                     entry.insert(next_depth);
-                    queue.push_back((to_id, next_depth));
+                    let target_is_callable = snapshot.symbol(to_id).is_some_and(|s| {
+                        matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                    });
+                    if kind == EdgeKind::Calls
+                        || target_is_callable
+                        || (!focal_is_callable && node == focal_id)
+                    {
+                        queue.push_back((to_id, next_depth));
+                    }
                 }
             }
         }
@@ -521,7 +546,9 @@ fn traverse_ast_subgraph(
                     visited_dist.entry(from_id)
                 {
                     entry.insert(next_depth);
-                    queue.push_back((from_id, next_depth));
+                    if kind == EdgeKind::Calls || (!focal_is_callable && node == focal_id) {
+                        queue.push_back((from_id, next_depth));
+                    }
                 }
             }
         }

@@ -617,6 +617,84 @@ impl LspSession {
         Ok(uri)
     }
 
+    fn query_document_symbol(
+        &mut self,
+        ctx: &WorkspaceContext,
+        doc_path: &RelPath,
+        lang: LanguageId,
+        symbol: &str,
+    ) -> Result<Option<ResolvedSemanticSymbol>, AxError> {
+        let uri = self.ensure_document_open(ctx, doc_path, lang)?;
+        let timeout = self.client.request_timeout();
+        match self.client.send_request(
+            "textDocument/documentSymbol",
+            &json!({ "textDocument": { "uri": uri } }),
+            timeout,
+        ) {
+            Ok(resp) => {
+                if let Some(matched) =
+                    match_document_symbols(ctx, &self.canonical_repo, doc_path, lang, symbol, &resp)
+                {
+                    self.remember_symbol(&matched);
+                    return Ok(Some(matched));
+                }
+                Ok(None)
+            }
+            Err(err @ AxError::ResourceLimitOrMaliciousArchive { .. }) => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+
+    fn resolve_symbol_via_ast_candidates(
+        &mut self,
+        ctx: &WorkspaceContext,
+        lang: LanguageId,
+        symbol: &str,
+    ) -> Result<Option<ResolvedSemanticSymbol>, AxError> {
+        let Ok(snapshot) = ctx.index_store().axs_store().load_or_build(
+            ctx,
+            crate::graph::CPM_DEFAULT_GAMMA,
+            false,
+        ) else {
+            return Ok(None);
+        };
+
+        let mut candidate_paths: Vec<RelPath> = Vec::new();
+        for exact_qualified in [true, false] {
+            for rec in &snapshot.symbol_table {
+                let matches_lang = Path::new(rec.rel_path.as_str())
+                    .extension()
+                    .and_then(OsStr::to_str)
+                    .and_then(LanguageId::from_extension)
+                    == Some(lang);
+                if !matches_lang {
+                    continue;
+                }
+                let matches_name = if exact_qualified {
+                    rec.qualified_name == symbol
+                } else {
+                    rec.name == symbol
+                };
+                if matches_name && !candidate_paths.contains(&rec.rel_path) {
+                    candidate_paths.push(rec.rel_path.clone());
+                    if candidate_paths.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if candidate_paths.len() >= 4 {
+                break;
+            }
+        }
+
+        for cand_path in &candidate_paths {
+            if let Some(matched) = self.query_document_symbol(ctx, cand_path, lang, symbol)? {
+                return Ok(Some(matched));
+            }
+        }
+        Ok(None)
+    }
+
     fn resolve_symbol(
         &mut self,
         ctx: &WorkspaceContext,
@@ -631,30 +709,10 @@ impl LspSession {
         }
 
         // 1. If a file hint is provided, query textDocument/documentSymbol first.
-        if let Some(hint_path) = file_hint {
-            let uri = self.ensure_document_open(ctx, hint_path, lang)?;
-            let timeout = self.client.request_timeout();
-            match self.client.send_request(
-                "textDocument/documentSymbol",
-                &json!({ "textDocument": { "uri": uri } }),
-                timeout,
-            ) {
-                Ok(resp) => {
-                    if let Some(matched) = match_document_symbols(
-                        ctx,
-                        &self.canonical_repo,
-                        hint_path,
-                        lang,
-                        symbol,
-                        &resp,
-                    ) {
-                        self.remember_symbol(&matched);
-                        return Ok(Some(matched));
-                    }
-                }
-                Err(err @ AxError::ResourceLimitOrMaliciousArchive { .. }) => return Err(err),
-                Err(_) => {}
-            }
+        if let Some(hint_path) = file_hint
+            && let Some(matched) = self.query_document_symbol(ctx, hint_path, lang, symbol)?
+        {
+            return Ok(Some(matched));
         }
 
         // 2. Query workspace/symbol.
@@ -666,6 +724,16 @@ impl LspSession {
             match_workspace_symbols(ctx, &self.canonical_repo, lang, symbol, file_hint, &ws_resp)
         {
             self.remember_symbol(&matched);
+            return Ok(Some(matched));
+        }
+
+        // 2b. When cold LSP servers (e.g. rust-analyzer right after initialize) have not
+        // yet finished background workspace indexing, seed textDocument/documentSymbol
+        // via the workspace AST symbol index so `LspVerified` slicing succeeds in ~45 ms
+        // even without an explicit `file_hint`.
+        if file_hint.is_none()
+            && let Some(matched) = self.resolve_symbol_via_ast_candidates(ctx, lang, symbol)?
+        {
             return Ok(Some(matched));
         }
 

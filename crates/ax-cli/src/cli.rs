@@ -308,7 +308,7 @@ pub(crate) struct SliceArgs {
     #[arg(long, value_enum, default_value_t = CliSliceDirection::Both)]
     pub(crate) direction: CliSliceDirection,
     /// Maximum causal traversal depth (`1..=6`).
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, visible_alias = "depth", default_value_t = 2)]
     pub(crate) max_depth: u8,
     /// Optional token budget limit (folds excess spans into `[READ_RECIPE]` pointers).
     #[arg(long)]
@@ -393,7 +393,7 @@ pub(crate) struct GraphArgs {
     #[arg(long = "edge-kind", value_parser = parse_edge_kind)]
     pub(crate) edge_kinds: Vec<EdgeKind>,
     /// Top-k hub limit for `god-nodes` (default `20`).
-    #[arg(long)]
+    #[arg(long, visible_alias = "limit")]
     pub(crate) top_k: Option<u32>,
     /// Optional community filter for `god-nodes`.
     #[arg(long)]

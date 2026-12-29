@@ -283,17 +283,84 @@ pub(crate) fn resolve_unique_heading_path(
         .collect();
 
     match fallback_matches.as_slice() {
+        [single] => return Ok(*single),
+        [] => {}
+        many => {
+            return Err(AxError::TargetNotFound {
+                target: format!(
+                    "{format:?} heading path [{}] matched {} times (ambiguous)",
+                    path.join(" > "),
+                    many.len()
+                ),
+            });
+        }
+    }
+
+    resolve_unique_suffix_heading_path(headings, format, path, &normalized_query)
+}
+
+fn resolve_unique_suffix_heading_path(
+    headings: &[ParsedMarkupHeading],
+    format: DocMarkupFormat,
+    path: &[String],
+    normalized_query: &[String],
+) -> Result<usize, AxError> {
+    // Pass 3: Unique contiguous ancestor-suffix match (allows omitting the top-level document
+    // H1/L1 title when the trailing heading path uniquely identifies one section).
+    let suffix_matches: Vec<usize> = headings
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| {
+            if h.ancestor_indices.len() < path.len() {
+                return false;
+            }
+            let suffix = &h.ancestor_indices[h.ancestor_indices.len().saturating_sub(path.len())..];
+            suffix
+                .iter()
+                .zip(path.iter())
+                .zip(normalized_query.iter())
+                .all(|((&anc_idx, raw_seg), norm_seg)| {
+                    headings.get(anc_idx).is_some_and(|anc| {
+                        heading_matches_segment(anc, raw_seg)
+                            || (!norm_seg.is_empty() && anc.normalized_title == *norm_seg)
+                    })
+                })
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+
+    match suffix_matches.as_slice() {
         [single] => Ok(*single),
         [] => Err(AxError::TargetNotFound {
             target: format!("{format:?} heading path [{}] not found", path.join(" > ")),
         }),
-        many => Err(AxError::TargetNotFound {
-            target: format!(
-                "{format:?} heading path [{}] matched {} times (ambiguous)",
-                path.join(" > "),
-                many.len()
-            ),
-        }),
+        many => {
+            let exact_raw_suffix: Vec<usize> = many
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    headings.get(idx).is_some_and(|h| {
+                        let suffix = &h.ancestor_indices
+                            [h.ancestor_indices.len().saturating_sub(path.len())..];
+                        suffix.iter().zip(path.iter()).all(|(&anc_idx, seg)| {
+                            headings
+                                .get(anc_idx)
+                                .is_some_and(|anc| anc.raw_title == seg.trim())
+                        })
+                    })
+                })
+                .collect();
+            if let [single] = exact_raw_suffix.as_slice() {
+                return Ok(*single);
+            }
+            Err(AxError::TargetNotFound {
+                target: format!(
+                    "{format:?} heading path [{}] matched {} times (ambiguous; include parent heading segments)",
+                    path.join(" > "),
+                    many.len()
+                ),
+            })
+        }
     }
 }
 
@@ -947,6 +1014,38 @@ Final section.
             &["Parent".to_owned(), "DONE Task".to_owned()],
         )?;
         assert_eq!(exact, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn unique_suffix_heading_path_resolves_without_root_h1_and_ambiguous_suffix_fails_closed()
+    -> Result<(), AxError> {
+        let md = "# Document Title\n## Part A\n### Unique Leaf\nBody 1\n### Shared Leaf\nBody 2\n## Part B\n### Shared Leaf\nBody 3\n";
+        let headings = parse_markup_headings(md, DocMarkupFormat::Markdown)?;
+
+        // Omitting `# Document Title` and `## Part A` resolves `Unique Leaf` cleanly.
+        let unique_idx = resolve_unique_heading_path(
+            &headings,
+            DocMarkupFormat::Markdown,
+            &["Unique Leaf".to_owned()],
+        )?;
+        assert_eq!(headings[unique_idx].normalized_title, "Unique Leaf");
+
+        // Ambiguous suffix `["Shared Leaf"]` still fails closed with TargetNotFound (exit 6).
+        let ambig = resolve_unique_heading_path(
+            &headings,
+            DocMarkupFormat::Markdown,
+            &["Shared Leaf".to_owned()],
+        );
+        assert!(matches!(ambig, Err(AxError::TargetNotFound { .. })));
+
+        // Disambiguating via parent suffix `["Part B", "Shared Leaf"]` (still omitting H1) resolves cleanly!
+        let disambig_idx = resolve_unique_heading_path(
+            &headings,
+            DocMarkupFormat::Markdown,
+            &["Part B".to_owned(), "Shared Leaf".to_owned()],
+        )?;
+        assert_eq!(disambig_idx, 5);
         Ok(())
     }
 }

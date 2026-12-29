@@ -136,7 +136,7 @@ Example `ax skeleton` header output (verified live on this repository):
 
 ### Global, Repository-Independent Registration (Recommended)
 
-Register `ax` **once** globally in your MCP client—no hardcoded per-project `--repo` flag required. `ax serve --mcp` dynamically resolves active repositories from MCP client workspace roots or an optional per-call `"repo"` parameter on any tool invocation, caching confined handles inside a bounded LRU `WorkspacePool`:
+Register `ax` globally in your MCP client. `ax serve --mcp` dynamically resolves active repositories from MCP client workspace roots or an optional per-call `"repo"` parameter on any tool invocation, caching confined handles inside a bounded LRU `WorkspacePool`:
 
 ```json
 {
