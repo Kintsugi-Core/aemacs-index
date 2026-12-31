@@ -745,3 +745,90 @@ fn run_ndjson_mcp_subprocess(allowed_root: &str, messages: &[Value]) -> TestResu
         .collect::<Result<Vec<_>, _>>()?;
     Ok(responses)
 }
+
+#[test]
+fn mcp_serve_applies_2300_transport_default_and_honors_default_slice_budget_override() -> TestResult
+{
+    use core::fmt::Write as _;
+
+    let ws = tempfile::tempdir()?;
+    let mut engine_src = String::from("pub fn entry() -> u64 {\n    let mut acc = 0_u64;\n");
+    for idx in 0..24_u32 {
+        let _ = writeln!(engine_src, "    acc = acc.saturating_add(step_{idx:02}());");
+    }
+    engine_src.push_str("    acc\n}\n\n");
+    for idx in 0..24_u32 {
+        let _ = writeln!(engine_src, "pub fn step_{idx:02}() -> u64 {{");
+        for line in 0..18_u32 {
+            let _ = writeln!(
+                engine_src,
+                "    let v_{line} = {idx}_u64.saturating_mul({line}).saturating_add(7);"
+            );
+        }
+        engine_src.push_str("    v_17\n}\n\n");
+    }
+    write_rel(ws.path(), "src/lib.rs", engine_src.as_bytes())?;
+    let repo_str = ws.path().to_string_lossy().into_owned();
+
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-11-25" } }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "code_slice",
+                "arguments": {
+                    "repo": repo_str,
+                    "symbol": "entry",
+                    "direction": "outgoing",
+                    "max_depth": 1,
+                    "allow_ast_fallback": true
+                }
+            }
+        }),
+    ];
+
+    let mut stdin_buf = Vec::new();
+    for msg in &messages {
+        serde_json::to_writer(&mut stdin_buf, msg)?;
+        stdin_buf.push(b'\n');
+    }
+
+    // 1. Default `ax serve --mcp` uses `MCP_CODE_SLICE_DEFAULT_TOKEN_BUDGET` (2300 -> < 10 KiB).
+    let default_out = run_ax_with_stdin(&["serve", "--mcp"], &stdin_buf)?;
+    assert_eq!(default_out.status.code(), Some(0));
+    let default_frames: Vec<Value> = String::from_utf8(default_out.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    let default_text = default_frames[1]["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("missing default MCP code_slice text")?;
+    let default_total_tokens = default_frames[1]["result"]["structuredContent"]["total_tokens"]
+        .as_u64()
+        .ok_or("missing structuredContent.total_tokens")?;
+    assert!(default_total_tokens <= 2_300);
+    assert!(
+        default_text.len() < 10_240,
+        "expected default MCP code_slice text < 10_240 bytes, got {}",
+        default_text.len()
+    );
+
+    // 2. Explicit `--default-slice-budget 400` tightens server-wide default when omitted per call.
+    let tight_out = run_ax_with_stdin(
+        &["serve", "--mcp", "--default-slice-budget", "400"],
+        &stdin_buf,
+    )?;
+    assert_eq!(tight_out.status.code(), Some(0));
+    let tight_frames: Vec<Value> = String::from_utf8(tight_out.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<_>, _>>()?;
+    let tight_total_tokens = tight_frames[1]["result"]["structuredContent"]["total_tokens"]
+        .as_u64()
+        .ok_or("missing tight structuredContent.total_tokens")?;
+    assert!(tight_total_tokens <= 400);
+    assert!(tight_total_tokens < default_total_tokens);
+    Ok(())
+}

@@ -326,6 +326,8 @@ mod tests {
             "ax",
             "serve",
             "--mcp",
+            "--default-slice-budget",
+            "2300",
             "--repo",
             root_str,
             "--lsp-trust",
@@ -337,6 +339,7 @@ mod tests {
             return Err("expected Serve subcommand".into());
         };
         assert!(serve_args.mcp);
+        assert_eq!(serve_args.default_slice_budget, Some(2_300));
         assert_eq!(
             LspTrustMode::from(parsed.trust.lsp_trust),
             LspTrustMode::Trusted

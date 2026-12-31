@@ -148,8 +148,9 @@ pub fn format_two_zone_map(request: &TwoZoneRequest<'_>) -> Result<TwoZoneMap, A
     }
 
     // --- ZONE A: Strictly invariant static backbone (zero S_0 / recipe / body leakage) ---
+    let damped_unseeded = damp_unseeded_test_scores(request.nodes, request.unseeded_scores);
     let b_a = floor_ratio_u32(budget, ratio);
-    let zone_a = build_zone_a(request.nodes, request.unseeded_scores, b_a)?;
+    let zone_a = build_zone_a(request.nodes, &damped_unseeded, b_a)?;
     let zone_a_blake3_8 = compute_blake3_8(&zone_a.text);
 
     // --- ZONE B: Absorbs unused Zone-A slack (B_B = B - zone_a_tokens) ---
@@ -162,9 +163,17 @@ pub fn format_two_zone_map(request: &TwoZoneRequest<'_>) -> Result<TwoZoneMap, A
     let zone_b_header_tokens = estimate_tokens(&zone_b_header);
     let zone_b_celf_budget = b_b.saturating_sub(zone_b_header_tokens);
 
+    let damped_zone_b;
+    let effective_zone_b_scores: &[f64] = if has_valid_seeds {
+        request.seeded_scores
+    } else {
+        damped_zone_b = damp_unseeded_test_scores(request.nodes, request.seeded_scores);
+        &damped_zone_b
+    };
+
     let celf_b = run_modified_celf(&CelfRequest {
         nodes: request.nodes,
-        scores: request.seeded_scores,
+        scores: effective_zone_b_scores,
         budget: zone_b_celf_budget,
         initial_selected: &zone_a.selected,
         seed_distances: Some(&seed_distances),
@@ -237,7 +246,7 @@ fn build_zone_a(
         0
     };
     if overview_cap > 0 {
-        let overview = format_community_overviews(nodes, overview_cap);
+        let overview = format_community_overviews(nodes, unseeded_scores, overview_cap);
         if !overview.is_empty() {
             let mut candidate = prefix.clone();
             candidate.push_str(&overview);
@@ -306,21 +315,37 @@ fn build_zone_a(
     })
 }
 
-fn format_community_overviews(nodes: &[PackNode], max_tokens: u32) -> String {
+fn format_community_overviews(
+    nodes: &[PackNode],
+    unseeded_scores: &[f64],
+    max_tokens: u32,
+) -> String {
     if nodes.is_empty() || max_tokens == 0 {
         return String::new();
     }
-    let mut communities: BTreeMap<CommunityId, (usize, BTreeSet<&str>)> = BTreeMap::new();
-    for node in nodes {
+    let mut communities: BTreeMap<CommunityId, (usize, f64, BTreeSet<&str>)> = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        let node_score = unseeded_scores
+            .get(idx)
+            .copied()
+            .filter(|s| s.is_finite() && *s > 0.0_f64)
+            .unwrap_or(0.0_f64);
         let entry = communities
             .entry(node.community)
-            .or_insert_with(|| (0, BTreeSet::new()));
+            .or_insert_with(|| (0, 0.0_f64, BTreeSet::new()));
         entry.0 = entry.0.saturating_add(1);
-        entry.1.insert(node.rel_path.as_str());
+        entry.1 += node_score;
+        entry.2.insert(node.rel_path.as_str());
     }
 
+    let mut ranked: Vec<(CommunityId, usize, f64, BTreeSet<&str>)> = communities
+        .into_iter()
+        .map(|(comm_id, (count, score_sum, paths))| (comm_id, count, score_sum, paths))
+        .collect();
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
     let mut out = String::new();
-    for (comm_id, (count, paths)) in communities {
+    for (comm_id, count, _score_sum, paths) in ranked {
         let mut line = String::new();
         let _ = write!(line, "# C{}: {count} symbols", comm_id.0);
         let mut sample_iter = paths.into_iter().take(2);
@@ -343,6 +368,68 @@ fn format_community_overviews(nodes: &[PackNode], max_tokens: u32) -> String {
         out = candidate;
     }
     out
+}
+
+/// Damping factor (`0.15`) applied to test symbols and containers during unseeded `repo_map`
+/// utility scoring so production architecture is prioritized over test harnesses.
+pub const TEST_SYMBOL_UNSEEDED_DAMPING: f64 = 0.15_f64;
+
+fn damp_unseeded_test_scores(nodes: &[PackNode], scores: &[f64]) -> Vec<f64> {
+    scores
+        .iter()
+        .enumerate()
+        .map(|(idx, &score)| {
+            if score.is_finite() && score > 0.0_f64 && nodes.get(idx).is_some_and(is_test_pack_node)
+            {
+                score * TEST_SYMBOL_UNSEEDED_DAMPING
+            } else {
+                score
+            }
+        })
+        .collect()
+}
+
+fn is_test_pack_node(node: &PackNode) -> bool {
+    is_test_path_or_symbol(node.rel_path.as_str(), node.qualified_name.as_str())
+}
+
+pub(crate) fn is_test_path_or_symbol(rel_path: &str, qualified_name: &str) -> bool {
+    if qualified_name == "tests"
+        || qualified_name.starts_with("tests::")
+        || qualified_name.ends_with("::tests")
+        || qualified_name.contains("::tests::")
+    {
+        return true;
+    }
+
+    let mut segments = rel_path.split('/').peekable();
+    while let Some(seg) = segments.next() {
+        let is_leaf = segments.peek().is_none();
+        if is_leaf {
+            let lower = seg.to_ascii_lowercase();
+            if lower.contains(".test.") || lower.contains(".spec.") {
+                return true;
+            }
+            let stem = lower
+                .rsplit_once('.')
+                .map_or(lower.as_str(), |(base, _)| base);
+            if stem == "tests"
+                || stem == "test"
+                || stem.ends_with("_test")
+                || stem.ends_with("_tests")
+                || stem.starts_with("test_")
+            {
+                return true;
+            }
+        } else if seg.eq_ignore_ascii_case("tests")
+            || seg.eq_ignore_ascii_case("test")
+            || seg.eq_ignore_ascii_case("__tests__")
+            || seg.eq_ignore_ascii_case("benches")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn render_zone_b_text(
@@ -908,6 +995,102 @@ mod tests {
             zone_a_ratio: None,
         });
         assert!(err.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn community_overview_ranking_and_test_symbol_damping_prioritize_production_architecture()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Node 0: test harness symbol in Community 0 (`tests/harness.rs`) with higher raw score.
+        // Node 1: inline `mod tests` symbol in Community 1 (`src/parser.rs`) with higher raw score.
+        // Node 2: production architecture symbol in Community 2 (`src/engine.rs`) with moderate score.
+        let nodes = vec![
+            PackNode::new(PackNodeSpec {
+                node_id: NodeId(0),
+                community: CommunityId(0),
+                rel_path: RelPath::parse("tests/harness.rs")?,
+                line_range: LineRange::new(1, 10)?,
+                start_byte: 0,
+                blake3_8: "00000000".to_owned(),
+                qualified_name: "harness::run_suite".to_owned(),
+                kind: SymbolKind::Function,
+                skeleton_text: "pub fn run_suite()".to_owned(),
+                full_body_text: None,
+                signature_type_closure: vec![],
+            })?,
+            PackNode::new(PackNodeSpec {
+                node_id: NodeId(1),
+                community: CommunityId(1),
+                rel_path: RelPath::parse("src/parser.rs")?,
+                line_range: LineRange::new(40, 55)?,
+                start_byte: 400,
+                blake3_8: "11111111".to_owned(),
+                qualified_name: "crate::parser::tests::smoke_test".to_owned(),
+                kind: SymbolKind::Function,
+                skeleton_text: "fn smoke_test()".to_owned(),
+                full_body_text: None,
+                signature_type_closure: vec![],
+            })?,
+            PackNode::new(PackNodeSpec {
+                node_id: NodeId(2),
+                community: CommunityId(2),
+                rel_path: RelPath::parse("src/engine.rs")?,
+                line_range: LineRange::new(1, 15)?,
+                start_byte: 0,
+                blake3_8: "22222222".to_owned(),
+                qualified_name: "crate::engine::execute_core".to_owned(),
+                kind: SymbolKind::Function,
+                skeleton_text: "pub fn execute_core()".to_owned(),
+                full_body_text: None,
+                signature_type_closure: vec![],
+            })?,
+        ];
+
+        // Raw score 0.40 on test nodes * 0.15 damping = 0.06 < production node's 0.20!
+        let unseeded = [0.40_f64, 0.40_f64, 0.20_f64];
+        let tight_map = format_two_zone_map(&TwoZoneRequest {
+            nodes: &nodes,
+            edges: &[],
+            unseeded_scores: &unseeded,
+            seeded_scores: &unseeded,
+            seed_nodes: &[],
+            token_budget: 150,
+            zone_a_ratio: Some(0.40_f64),
+        })?;
+        assert_eq!(
+            tight_map.zone_a_selected,
+            vec![NodeId(2)],
+            "expected production node to beat damped test nodes under tight ZONE_A budget"
+        );
+
+        let overview_map = format_two_zone_map(&TwoZoneRequest {
+            nodes: &nodes,
+            edges: &[],
+            unseeded_scores: &unseeded,
+            seeded_scores: &unseeded,
+            seed_nodes: &[],
+            token_budget: 480,
+            zone_a_ratio: Some(0.40_f64),
+        })?;
+
+        // Community 2 (production, mass 0.20) must render ahead of damped test communities C0/C1 (mass 0.06, tie-broken C0 < C1).
+        let c2_pos = overview_map
+            .zone_a_text
+            .find("# C2:")
+            .ok_or("expected # C2: overview line in ZONE_A")?;
+        let c0_pos = overview_map
+            .zone_a_text
+            .find("# C0:")
+            .ok_or("expected # C0: overview line in ZONE_A")?;
+        let c1_pos = overview_map
+            .zone_a_text
+            .find("# C1:")
+            .ok_or("expected # C1: overview line in ZONE_A")?;
+        assert!(
+            c2_pos < c0_pos && c0_pos < c1_pos,
+            "expected # C2 < # C0 < # C1 in ZONE_A overview:\n{}",
+            overview_map.zone_a_text
+        );
         Ok(())
     }
 }

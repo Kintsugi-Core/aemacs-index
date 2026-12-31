@@ -29,10 +29,11 @@ use crate::tools::contracts::{CausalEdge, SliceDirection, TypeStubRecord};
 use crate::types::{LanguageId, LineRange, ProvenanceTier, RelPath, SymbolKind};
 
 pub use lsp::{
-    HeadlessLspBackend, build_scrubbed_lsp_env, canonical_lsp_server_name,
+    HeadlessLspBackend, build_scrubbed_lsp_env, canonical_lsp_server_name, effective_is_sandboxed,
     effective_lsp_trust_mode, filter_trusted_path_dirs, is_scrubbed_secret_env_key,
-    lsp_initialization_options, lsp_language_id, lsp_server_args, resolve_trusted_binary_on_path,
-    resolve_trusted_lsp_binary,
+    is_typescript_native_lsp_version, lsp_initialization_options,
+    lsp_initialization_options_with_sandbox, lsp_language_id, lsp_server_args,
+    lsp_server_args_for_executable, resolve_trusted_binary_on_path, resolve_trusted_lsp_binary,
 };
 pub use lsp_protocol::{
     LSP_INIT_TIMEOUT_MS, LSP_REQUEST_TIMEOUT_MS, LspJsonRpcClient, LspLocation, LspPosition,
@@ -46,7 +47,10 @@ pub use scip_proto::{
     ScipRelationship, ScipSymbolInformation, ScipToolInfo, decode_scip_index, is_scip_definition,
     scip_range_to_line_range, validate_scip_wire_bounds, validate_scip_wire_bounds_with_limits,
 };
-pub use slice::{CODE_SLICE_MAX_DEPTH, CODE_SLICE_MIN_DEPTH, execute_code_slice};
+pub use slice::{
+    CODE_SLICE_DEFAULT_TOKEN_BUDGET, CODE_SLICE_MAX_DEPTH, CODE_SLICE_MIN_DEPTH,
+    MCP_CODE_SLICE_DEFAULT_TOKEN_BUDGET, execute_code_slice,
+};
 
 /// Canonical symbol resolution returned by a [`SemanticBackend`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="assets/ax-logo.svg" alt="aemacs-index emblem" width="240" />
+<img src="https://raw.githubusercontent.com/Kintsugi-Core/aemacs-index/main/assets/ax-logo.svg" alt="aemacs-index emblem" width="240" />
 
 # `aemacs-index` (`ax`)
 
 **Deterministic code intelligence, graph ranking, causal slicing, and atomic AST refactoring for humans and AI coding agents — in pure safe Rust.**
 
-![Rust 2024](https://img.shields.io/badge/Rust-2024-orange?style=flat-square&logo=rust)
+![Rust 1.101.0+ (2024)](https://img.shields.io/badge/Rust-1.101.0%2B%20(2024)-orange?style=flat-square&logo=rust)
 ![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue?style=flat-square)
 ![MCP stdio · FD 1-pure](https://img.shields.io/badge/MCP-stdio%20%C2%B7%20FD%201--pure-6f42c1?style=flat-square)
 ![Zero unsafe](https://img.shields.io/badge/unsafe__code-forbid-success?style=flat-square)
@@ -66,7 +66,7 @@ Read the full engineering walkthrough in **[`architecture/ARCHITECTURE.md`](arch
 
 ### Install from `crates.io`
 
-Requires a Rust toolchain supporting the **2024 edition**:
+Requires **Rust `1.101.0`+** (**2024 edition**):
 
 ```bash
 # Install the standalone `ax` CLI & MCP stdio server binary
@@ -172,7 +172,7 @@ To restrict dynamic MCP workspace resolution strictly beneath one or more approv
 }
 ```
 
-*(Note: Replace `"ax"` with the full path to `target/release/ax` if you did not run `cargo install`. Passing `--repo /path/to/your/repository` also remains supported when pinning a server instance to a single workspace, and `--no-ignore` includes `.gitignore`d scratchpad directories during traversal and search.)*
+*(Note: Replace `"ax"` with the full path to `target/release/ax` if you did not run `cargo install`. `ax serve --mcp` defaults `code_slice` to a transport-aware `2,300`-token budget so rendered slices stay `< 10 KiB` inline across MCP hosts; pass `--default-slice-budget <TOKENS>`—e.g. `--default-slice-budget 3500`—to override the server default. Passing `--repo /path/to/your/repository` also remains supported when pinning a server instance to a single workspace, and `--no-ignore` includes `.gitignore`d scratchpad directories during traversal and search.)*
 
 ---
 

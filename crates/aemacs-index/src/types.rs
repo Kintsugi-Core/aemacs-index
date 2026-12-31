@@ -184,17 +184,61 @@ impl RelPath {
         self.0.split('/').next().unwrap_or(self.0.as_str())
     }
 
-    /// Returns `true` if the leading path segment names protected VCS or index metadata.
+    /// Returns `true` if any path segment names protected VCS or index metadata.
     ///
-    /// Matches `.git`, `.jj`, `.hg`, and `.aemacs-index` ASCII case-insensitively.
+    /// Inspects all `/`-separated segments (protecting nested submodules and worktrees at any
+    /// depth), strips NTFS alternate data stream suffixes (`:...`) and trailing ASCII dots or
+    /// spaces, and matches `.git`, `.jj`, `.hg`, `.aemacs-index`, and canonical Windows NTFS
+    /// 8.3 short-name aliases (`git~N`, `giXXXX~N`, `jj~N`, `hg~N`, `aemacs~N`, `aeXXXX~N`)
+    /// ASCII case-insensitively.
     #[must_use]
     pub fn is_protected_metadata(&self) -> bool {
-        let first = self.first_segment();
-        first.eq_ignore_ascii_case(".git")
-            || first.eq_ignore_ascii_case(".jj")
-            || first.eq_ignore_ascii_case(".hg")
-            || first.eq_ignore_ascii_case(".aemacs-index")
+        self.0.split('/').any(is_protected_metadata_segment)
     }
+}
+
+fn is_protected_metadata_segment(seg: &str) -> bool {
+    let base = seg.split(':').next().unwrap_or(seg);
+    let cleaned = base.trim_end_matches(['.', ' ']);
+    cleaned.eq_ignore_ascii_case(".git")
+        || cleaned.eq_ignore_ascii_case(".jj")
+        || cleaned.eq_ignore_ascii_case(".hg")
+        || cleaned.eq_ignore_ascii_case(".aemacs-index")
+        || has_ntfs_tilde_digits(cleaned, "git")
+        || has_ntfs_hashed_tilde_digits(cleaned, "gi")
+        || has_ntfs_tilde_digits(cleaned, "jj")
+        || has_ntfs_hashed_tilde_digits(cleaned, "jj")
+        || has_ntfs_tilde_digits(cleaned, "hg")
+        || has_ntfs_hashed_tilde_digits(cleaned, "hg")
+        || has_ntfs_tilde_digits(cleaned, "aemacs")
+        || has_ntfs_hashed_tilde_digits(cleaned, "ae")
+}
+
+fn has_ascii_digits_only(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn has_ntfs_tilde_digits(cleaned: &str, prefix: &str) -> bool {
+    let Some((head, tail)) = cleaned.split_once('~') else {
+        return false;
+    };
+    head.eq_ignore_ascii_case(prefix) && has_ascii_digits_only(tail)
+}
+
+fn has_ntfs_hashed_tilde_digits(cleaned: &str, two_char_prefix: &str) -> bool {
+    let Some((head, tail)) = cleaned.split_once('~') else {
+        return false;
+    };
+    if head.len() != two_char_prefix.len().saturating_add(4) || !has_ascii_digits_only(tail) {
+        return false;
+    }
+    let Some(lead) = head.get(..two_char_prefix.len()) else {
+        return false;
+    };
+    let Some(hex_part) = head.get(two_char_prefix.len()..) else {
+        return false;
+    };
+    lead.eq_ignore_ascii_case(two_char_prefix) && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl<'de> Deserialize<'de> for RelPath {
@@ -504,16 +548,42 @@ mod tests {
         let protected = [
             ".git/hooks/pre-commit",
             ".GIT/config",
+            "subcrate/.git/hooks/post-checkout",
+            "a/b/.Git/config",
+            ".git./hooks/post-checkout",
+            ".git   ./config",
+            ".git::$INDEX_ALLOCATION/hooks/post-checkout",
+            "GIT~1/hooks/post-checkout",
+            "gi7e29~1/config",
             ".jj/repo",
+            "JJ~1/repo",
             ".hg/hgrc",
+            "HG~2/hgrc",
             ".aemacs-index/HEAD",
             ".AEMACS-INDEX/cache",
+            "AEMACS~1/tx/test",
+            "ae1a2b~1/tx/test",
         ];
         for raw in protected {
             let path = RelPath::parse(raw)?;
             assert!(
                 path.is_protected_metadata(),
                 "expected protected metadata flag for {raw:?}"
+            );
+        }
+
+        let allowed = [
+            ".gitignore",
+            ".gitmodules",
+            ".github/workflows/ci.yml",
+            "src/git_helper.rs",
+            "crates/aemacs-index/src/lib.rs",
+        ];
+        for raw in allowed {
+            let path = RelPath::parse(raw)?;
+            assert!(
+                !path.is_protected_metadata(),
+                "did not expect protected metadata flag for {raw:?}"
             );
         }
 

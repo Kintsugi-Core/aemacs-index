@@ -11,7 +11,7 @@ pub use celf::{
     run_modified_celf,
 };
 pub use two_zone::{
-    DEFAULT_ZONE_A_RATIO, MAX_ZONE_A_RATIO, MIN_ZONE_A_RATIO, TwoZoneMap, TwoZoneRequest,
-    ZONE_A_HEADER, ZONE_B_HEADER, compute_blake3_8, format_two_zone_map, truncate_to_token_budget,
-    validate_zone_a_ratio,
+    DEFAULT_ZONE_A_RATIO, MAX_ZONE_A_RATIO, MIN_ZONE_A_RATIO, TEST_SYMBOL_UNSEEDED_DAMPING,
+    TwoZoneMap, TwoZoneRequest, ZONE_A_HEADER, ZONE_B_HEADER, compute_blake3_8,
+    format_two_zone_map, truncate_to_token_budget, validate_zone_a_ratio,
 };

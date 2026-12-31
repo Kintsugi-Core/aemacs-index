@@ -20,11 +20,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Added heading-skeleton extraction (`--outline` / `outline_only`) to inspect document hierarchy, line ranges, and token footprints without reading full prose bodies.
   - Added targeted hierarchical subtree extraction (`--heading <SEGMENT>...` / `heading_path`) returning verified `BLAKE3` and `SHA-256` file digests for zero-TOCTOU read-modify-write round-trips with `inject_section`.
 - **Official `crates.io` Packaging Metadata:**
-  - Completed `crates.io` publication metadata (`readme`, `keywords`, `categories`, `documentation`, `homepage`, and clean package exclusions) for both `aemacs-index` (`cargo add aemacs-index`) and `ax-cli` (`cargo install ax-cli --locked`).
+  - Completed `crates.io` publication metadata (`rust-version = "1.101.0"`, `readme`, `keywords`, `categories`, `documentation`, `homepage`, absolute emblem asset URL, and clean package exclusions) for both `aemacs-index` (`cargo add aemacs-index`) and `ax-cli` (`cargo install ax-cli --locked`).
 - **Open-Source Governance & Public Hygiene:**
   - Added [`CONTRIBUTING.md`](CONTRIBUTING.md) with engineering invariants and step-by-step architectural guides for contributing new Tree-sitter language grammars and headless LSP adapters.
   - Added [`SECURITY.md`](SECURITY.md) detailing supported versions, hardened security boundaries, and dual-channel coordinated vulnerability disclosure.
   - Added [`CHANGELOG.md`](CHANGELOG.md) and generic dual-plane open-source repository hygiene checks (`./scripts/check_public_hygiene.py`).
+
+### Fixed & Hardened
+
+- **Security Write-Barrier & MCP Confinement Hardening:**
+  - Extended `RelPath::is_protected_metadata` across all path segments to protect nested Git submodules/worktrees at arbitrary depth, stripping NTFS alternate data stream suffixes (`:...`), trailing dots/spaces, and canonical Windows NTFS 8.3 short-name aliases (`GIT~1`, `GIxxxx~1`, `JJ~1`, `HG~1`, `AEMACS~1`, `AExxxx~1`).
+  - Hardened `project_nonexistent_path` in `ax serve --mcp` (`--allow-root`) to resolve existing symlink prefixes forward before applying lexical `..` segments, eliminating 1-bit symlink+`..` existence oracles.
+- **Unprivileged User-Namespace & Offline Headless LSP Support:**
+  - Added Linux unprivileged user-namespace `overflowuid` (`65534`) ownership validation when UID `0` is unmapped in `/proc/self/uid_map` (`bwrap`, rootless Podman/Docker, Flatpak) while preserving strict world-writable and non-repo executable checks.
+  - Added `rust-analyzer` HIR quiescence synchronization (`experimental/serverStatus` and `window/workDoneProgress/create` + `$/progress`), `--offline` / `CARGO_NET_OFFLINE=true` sandbox `cargo metadata` support, external stdlib `CallHierarchyItem` URI filtering, cross-file duplicate symbol disambiguation, native TypeScript 7+ `tsgo` / `tsc --lsp --stdio` resolution (falling back to `typescript-language-server`), multiline signature `boundary_types` scanning, and compact `call_edges` rendering in `code_slice` MCP text output.
+- **Workspace Walker Resilience & Context-Packing Precision:**
+  - Gracefully skip `PermissionDenied` subdirectories (`depth > 0`) during workspace traversal while failing closed on explicitly requested unreadable paths, and prune subdirectories for root-only filename literal globs.
+  - Upgraded `code_slice` (`3,500`-token library/CLI default budget preserved; `2,300`-token `< 10 KiB` transport-aware default in `ax serve --mcp` overridable via `--default-slice-budget <TOKENS>`) with zero-hint polyglot `.axs` language resolution, same-file locality sorting, zero-drop `folded_recipes`, and wrapper-honest distance-layered packing (`d = 0, 1, 2, ...`); ranked `repo_map` `ZONE_A` community overviews by total unseeded PPR mass with `0.15` test-symbol damping; and emitted sequential top-level production signatures for single-file `repo_skeleton` calls under tight token budgets.
 
 ---
 

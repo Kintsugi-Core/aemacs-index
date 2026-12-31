@@ -1040,6 +1040,18 @@ impl CodeSliceOutput {
             self.degraded_provenance,
             self.total_tokens
         );
+        let max_rendered_edges = 32_usize;
+        for edge in self.call_edges.iter().take(max_rendered_edges) {
+            let _ = writeln!(
+                out,
+                "edge {} -> {} [{:?}]",
+                edge.from_symbol, edge.to_symbol, edge.kind
+            );
+        }
+        if self.call_edges.len() > max_rendered_edges {
+            let omitted = self.call_edges.len().saturating_sub(max_rendered_edges);
+            let _ = writeln!(out, "# ... (+{omitted} further edges)");
+        }
         for body in &self.participating_bodies {
             let _ = writeln!(
                 out,
@@ -2239,5 +2251,45 @@ mod tests {
         assert!(rendered.contains("=== [ZONE_B: DYNAMIC_TASK_FOCUS] ===\n"));
         assert!(rendered.contains("[READ_RECIPE] src/lib.rs"));
         assert!(!rendered.contains("\\n"));
+    }
+
+    #[test]
+    fn code_slice_render_mcp_text_displays_call_edges_and_bounds_overflow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let edges: Vec<super::CausalEdge> = (0..35_u32)
+            .map(|idx| super::CausalEdge {
+                from_symbol: "engine::entry".to_owned(),
+                to_symbol: format!("engine::callee_{idx:02}"),
+                kind: crate::types::EdgeKind::Calls,
+                provenance: crate::types::ProvenanceTier::LspVerified,
+                confidence: 1.0,
+            })
+            .collect();
+
+        let output = super::CodeSliceOutput {
+            focal_symbol: super::SymbolSummary {
+                name: "entry".to_owned(),
+                qualified_name: "engine::entry".to_owned(),
+                kind: crate::types::SymbolKind::Function,
+                path: "src/engine.rs".to_owned(),
+                range: crate::types::LineRange::new(1, 5)?,
+                blake3_8: "deadbeef".to_owned(),
+            },
+            resolved_backend: "headless_lsp".to_owned(),
+            provenance_tier: crate::types::ProvenanceTier::LspVerified,
+            degraded_provenance: false,
+            call_edges: edges,
+            participating_bodies: Vec::new(),
+            boundary_types: Vec::new(),
+            folded_recipes: Vec::new(),
+            total_tokens: 42,
+        };
+
+        let rendered = output.render_mcp_text();
+        assert!(rendered.contains("edge engine::entry -> engine::callee_00 [Calls]\n"));
+        assert!(rendered.contains("edge engine::entry -> engine::callee_31 [Calls]\n"));
+        assert!(!rendered.contains("edge engine::entry -> engine::callee_32 [Calls]\n"));
+        assert!(rendered.contains("# ... (+3 further edges)\n"));
+        Ok(())
     }
 }

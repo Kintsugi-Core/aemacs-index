@@ -2,9 +2,12 @@
 name = "aemacs-index"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
 description.workspace = true
 readme = "../../README.md"
 keywords = ["code-intelligence", "tree-sitter", "mcp", "pagerank", "refactoring"]

@@ -112,8 +112,10 @@ impl IncludePrefixPruner {
     /// Builds a sound directory-prefix pruner from `include_globs`.
     ///
     /// Returns `None` (disabling subtree pruning) whenever `include_globs` is empty or any
-    /// pattern starts with a glob wildcard or root-level literal so no valid matches can ever
-    /// be dropped.
+    /// pattern begins with a glob wildcard so no valid matches can ever be dropped. Root-level
+    /// filename literals containing no `'/'` and no glob wildcards (e.g. `"Cargo.toml"`) match
+    /// exclusively at workspace root `""` (depth `0`) and prune subdirectories unless another
+    /// glob allows deeper paths.
     #[must_use]
     pub fn from_globs(include_globs: &[String]) -> Option<Self> {
         if include_globs.is_empty() {
@@ -125,6 +127,9 @@ impl IncludePrefixPruner {
             let mut trimmed = raw.as_str();
             while let Some(rest) = trimmed.strip_prefix("./") {
                 trimmed = rest;
+            }
+            if !trimmed.is_empty() && !trimmed.contains(['/', '\\']) && !is_glob_pattern(trimmed) {
+                continue;
             }
             let trimmed = trimmed.trim_end_matches('/');
             let segments: Vec<&str> = trimmed.split('/').filter(|seg| !seg.is_empty()).collect();
@@ -307,7 +312,7 @@ pub fn walk_workspace(
 
     if options.respect_gitignore {
         load_root_exclude_matcher(root_dir_ref, &mut ignore_stack)?;
-        load_dir_ignore_matchers(root_dir_ref, "", overlay, &mut ignore_stack)?;
+        load_dir_ignore_matchers(root_dir_ref, "", overlay, false, &mut ignore_stack)?;
     }
 
     let (start_rel, root_blocked) = if let Some(sub) = options.root_subdir.as_ref() {
@@ -401,10 +406,13 @@ fn execute_walk_worklist(
             continue;
         }
 
+        let skip_permission_denied = frame.depth > 0;
         let owned_frame_dir = if frame.rel_dir.is_empty() {
             None
         } else {
-            let Some(dir) = open_frame_dir_nofollow(root_dir_ref, &frame.rel_dir)? else {
+            let Some(dir) =
+                open_frame_dir_nofollow(root_dir_ref, &frame.rel_dir, skip_permission_denied)?
+            else {
                 continue;
             };
             Some(dir)
@@ -413,7 +421,13 @@ fn execute_walk_worklist(
 
         let mut active_stack = frame.ignore_stack;
         if eval_ctx.respect_gitignore && frame.depth > 0 {
-            load_dir_ignore_matchers(active_dir_ref, &frame.rel_dir, overlay, &mut active_stack)?;
+            load_dir_ignore_matchers(
+                active_dir_ref,
+                &frame.rel_dir,
+                overlay,
+                true,
+                &mut active_stack,
+            )?;
         }
 
         let child_dir_rels = visit_walk_dir(
@@ -421,6 +435,7 @@ fn execute_walk_worklist(
             &frame.rel_dir,
             &active_stack,
             eval_ctx,
+            skip_permission_denied,
             matched,
         )?;
 
@@ -454,13 +469,19 @@ struct WalkEvalContext<'a> {
 /// replacing the intermediate directory descriptor in place so at most one owned descriptor
 /// is held at a time.
 ///
-/// Returns `Ok(None)` if any segment vanished or was concurrently swapped to a symlink or
-/// non-directory during traversal.
-fn open_frame_dir_nofollow(root_dir: &Dir, rel_dir: &str) -> Result<Option<Dir>, AxError> {
+/// Returns `Ok(None)` if any segment vanished, was concurrently swapped to a symlink or
+/// non-directory, or denied permissions at `depth > 0` during workspace traversal.
+fn open_frame_dir_nofollow(
+    root_dir: &Dir,
+    rel_dir: &str,
+    skip_permission_denied: bool,
+) -> Result<Option<Dir>, AxError> {
     let mut owned_cur: Option<Dir> = None;
     for segment in rel_dir.split('/') {
         let parent = owned_cur.as_ref().unwrap_or(root_dir);
-        let Some(next) = open_subdir_nofollow_skip_symlink(parent, segment)? else {
+        let Some(next) =
+            open_subdir_nofollow_skip_symlink(parent, segment, skip_permission_denied)?
+        else {
             return Ok(None);
         };
         owned_cur = Some(next);
@@ -471,10 +492,16 @@ fn open_frame_dir_nofollow(root_dir: &Dir, rel_dir: &str) -> Result<Option<Dir>,
 fn collect_sorted_dir_entries(
     dir: &Dir,
     rel_dir: &str,
+    skip_permission_denied: bool,
 ) -> Result<Vec<(String, cap_std::fs::FileType)>, AxError> {
     let entries = match dir.entries() {
         Ok(iter) => iter,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || (skip_permission_denied && err.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(Vec::new());
+        }
         Err(err) => {
             return Err(AxError::InternalIoOrIndexError {
                 message: format!("failed to read directory '{rel_dir}': {err}"),
@@ -486,7 +513,13 @@ fn collect_sorted_dir_entries(
     for entry_res in entries {
         let entry = match entry_res {
             Ok(entry) => entry,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || (skip_permission_denied
+                        && err.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                continue;
+            }
             Err(err) => {
                 return Err(AxError::InternalIoOrIndexError {
                     message: format!("failed to iterate directory entry under '{rel_dir}': {err}"),
@@ -500,7 +533,13 @@ fn collect_sorted_dir_entries(
 
         let file_type = match entry.file_type() {
             Ok(ft) => ft,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || (skip_permission_denied
+                        && err.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                continue;
+            }
             Err(err) => {
                 return Err(AxError::InternalIoOrIndexError {
                     message: format!("failed to inspect file type for '{name}': {err}"),
@@ -525,9 +564,10 @@ fn visit_walk_dir(
     rel_dir: &str,
     active_stack: &[ScopedIgnore],
     ctx: &WalkEvalContext<'_>,
+    skip_permission_denied: bool,
     matched: &mut BTreeMap<RelPath, WalkedFile>,
 ) -> Result<Vec<String>, AxError> {
-    let child_names = collect_sorted_dir_entries(dir, rel_dir)?;
+    let child_names = collect_sorted_dir_entries(dir, rel_dir, skip_permission_denied)?;
     let mut child_dir_rels = Vec::new();
 
     for (name, file_type) in child_names {
@@ -814,7 +854,7 @@ fn resolve_walk_subdir(
             && !blocked
             && let Some(dir) = owned_current.as_ref()
         {
-            load_dir_ignore_matchers(dir, &current_rel, overlay, ignore_stack)?;
+            load_dir_ignore_matchers(dir, &current_rel, overlay, false, ignore_stack)?;
         }
     }
 
@@ -907,7 +947,8 @@ fn merge_overlay_entries(
 }
 
 /// Evaluates whether a path (possibly with newly staged non-existent parent dirs) is ignored
-/// by stacked `.git/info/exclude`, `.gitignore`, and `.ignore` rules from the workspace root.
+/// Checks whether an overlay file path (whose intermediate directories may not exist on disk) is
+/// ignored by stacked `.git/info/exclude`, `.gitignore`, and `.ignore` rules from the workspace root.
 fn is_path_ignored_from_root(
     root_dir: &Dir,
     rel_path: &RelPath,
@@ -915,7 +956,7 @@ fn is_path_ignored_from_root(
 ) -> Result<bool, AxError> {
     let mut stack = Vec::new();
     load_root_exclude_matcher(root_dir, &mut stack)?;
-    load_dir_ignore_matchers(root_dir, "", overlay, &mut stack)?;
+    load_dir_ignore_matchers(root_dir, "", overlay, false, &mut stack)?;
 
     let mut current_dir: Option<Dir> =
         Some(
@@ -938,9 +979,9 @@ fn is_path_ignored_from_root(
 
         if !is_last
             && let Some(dir) = current_dir.as_ref()
-            && let Some(sub) = open_subdir_nofollow_skip_symlink(dir, segment)?
+            && let Some(sub) = open_subdir_nofollow_skip_symlink(dir, segment, true)?
         {
-            load_dir_ignore_matchers(&sub, &current_rel, overlay, &mut stack)?;
+            load_dir_ignore_matchers(&sub, &current_rel, overlay, true, &mut stack)?;
             current_dir = Some(sub);
         } else if !is_last {
             current_dir = None;
@@ -953,13 +994,13 @@ fn is_path_ignored_from_root(
 /// Loads `.git/info/exclude` strictly through the confined workspace root without following
 /// symlinks.
 fn load_root_exclude_matcher(root_dir: &Dir, stack: &mut Vec<ScopedIgnore>) -> Result<(), AxError> {
-    let Some(git_dir) = open_subdir_nofollow_skip_symlink(root_dir, ".git")? else {
+    let Some(git_dir) = open_subdir_nofollow_skip_symlink(root_dir, ".git", true)? else {
         return Ok(());
     };
-    let Some(info_dir) = open_subdir_nofollow_skip_symlink(&git_dir, "info")? else {
+    let Some(info_dir) = open_subdir_nofollow_skip_symlink(&git_dir, "info", true)? else {
         return Ok(());
     };
-    if let Some(content) = read_ignore_file_confined(&info_dir, "exclude")?
+    if let Some(content) = read_ignore_file_confined(&info_dir, "exclude", true)?
         && let Some(matcher) = compile_gitignore_rules(&content)
     {
         stack.push(ScopedIgnore {
@@ -976,10 +1017,11 @@ fn load_dir_ignore_matchers(
     dir: &Dir,
     rel_dir: &str,
     overlay: Option<&VirtualOverlay>,
+    skip_permission_denied: bool,
     stack: &mut Vec<ScopedIgnore>,
 ) -> Result<(), AxError> {
     for filename in [".gitignore", ".ignore"] {
-        let content = load_ignore_text(dir, rel_dir, filename, overlay)?;
+        let content = load_ignore_text(dir, rel_dir, filename, overlay, skip_permission_denied)?;
         if let Some(text) = content
             && let Some(matcher) = compile_gitignore_rules(&text)
         {
@@ -997,6 +1039,7 @@ fn load_ignore_text(
     rel_dir: &str,
     filename: &str,
     overlay: Option<&VirtualOverlay>,
+    skip_permission_denied: bool,
 ) -> Result<Option<String>, AxError> {
     if let Some(ov) = overlay {
         let full_rel = join_rel(rel_dir, filename);
@@ -1006,16 +1049,25 @@ fn load_ignore_text(
             return Ok(Some(staged_content.clone()));
         }
     }
-    read_ignore_file_confined(dir, filename)
+    read_ignore_file_confined(dir, filename, skip_permission_denied)
 }
 
 /// Reads an ignore file in `64 KiB` chunks without following symlinks, returning `Ok(None)`
 /// if the file is absent, is a symlink/non-regular file, exceeds [`MAX_IGNORE_FILE_BYTES`],
 /// or is binary/non-`UTF-8`.
-fn read_ignore_file_confined(dir: &Dir, filename: &str) -> Result<Option<String>, AxError> {
+fn read_ignore_file_confined(
+    dir: &Dir,
+    filename: &str,
+    skip_permission_denied: bool,
+) -> Result<Option<String>, AxError> {
     let meta = match dir.symlink_metadata(filename) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || (skip_permission_denied && err.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(None);
+        }
         Err(err) => {
             return Err(AxError::InternalIoOrIndexError {
                 message: format!("failed to inspect ignore file '{filename}': {err}"),
@@ -1031,7 +1083,12 @@ fn read_ignore_file_confined(dir: &Dir, filename: &str) -> Result<Option<String>
     opts.read(true).follow(FollowSymlinks::No);
     let mut file = match dir.open_with(filename, &opts) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || (skip_permission_denied && err.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            return Ok(None);
+        }
         Err(err) => {
             // Concurrent swap to symlink or permission issue on ignore file: skip safely if symlink.
             if dir
@@ -1051,11 +1108,17 @@ fn read_ignore_file_confined(dir: &Dir, filename: &str) -> Result<Option<String>
     let mut sniffed = 0_usize;
 
     loop {
-        let read_len = file
-            .read(&mut chunk)
-            .map_err(|err| AxError::InternalIoOrIndexError {
-                message: format!("failed to read ignore file '{filename}': {err}"),
-            })?;
+        let read_len = match file.read(&mut chunk) {
+            Ok(n) => n,
+            Err(err) if skip_permission_denied && err.kind() == io::ErrorKind::PermissionDenied => {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(AxError::InternalIoOrIndexError {
+                    message: format!("failed to read ignore file '{filename}': {err}"),
+                });
+            }
+        };
         if read_len == 0 {
             break;
         }
@@ -1193,10 +1256,19 @@ pub(crate) fn validate_confined_glob(raw: &str) -> Result<(), AxError> {
     Ok(())
 }
 
-fn open_subdir_nofollow_skip_symlink(parent: &Dir, name: &str) -> Result<Option<Dir>, AxError> {
+fn open_subdir_nofollow_skip_symlink(
+    parent: &Dir,
+    name: &str,
+    skip_permission_denied: bool,
+) -> Result<Option<Dir>, AxError> {
     match parent.open_dir_nofollow(name) {
         Ok(dir) => Ok(Some(dir)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || (skip_permission_denied && err.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            Ok(None)
+        }
         Err(err) => {
             if let Ok(meta) = parent.symlink_metadata(name)
                 && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
@@ -1670,10 +1742,13 @@ mod tests {
             IncludePrefixPruner::from_globs(&["{crates,docs}/**".to_owned()]),
             None
         );
-        assert_eq!(
-            IncludePrefixPruner::from_globs(&["Cargo.toml".to_owned()]),
-            None
-        );
+        let Some(root_literal_pruner) = IncludePrefixPruner::from_globs(&["Cargo.toml".to_owned()])
+        else {
+            return Err("expected root-only IncludePrefixPruner for Cargo.toml".into());
+        };
+        assert!(root_literal_pruner.allows_dir(""));
+        assert!(!root_literal_pruner.allows_dir("crates"));
+        assert!(!root_literal_pruner.allows_dir("docs"));
         assert_eq!(IncludePrefixPruner::from_globs(&["docs/".to_owned()]), None);
 
         // End-to-end walk with prefix pruning returns exact matches across sibling trees.

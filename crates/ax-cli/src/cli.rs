@@ -717,6 +717,9 @@ pub(crate) struct ServeArgs {
     /// Restrict dynamic MCP workspace resolution to directories inside these root(s) (repeatable).
     #[arg(long = "allow-root")]
     pub(crate) allow_roots: Vec<PathBuf>,
+    /// Default token budget for MCP causal slices when omitted per call (defaults to 2300).
+    #[arg(long = "default-slice-budget", value_name = "TOKENS")]
+    pub(crate) default_slice_budget: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -785,7 +788,8 @@ fn run_serve(
         });
     }
     mcp::install_stderr_panic_hook();
-    let pool = mcp::WorkspacePool::new(repo, &serve_args.allow_roots, lsp_trust, sandboxed)?;
+    let pool = mcp::WorkspacePool::new(repo, &serve_args.allow_roots, lsp_trust, sandboxed)?
+        .with_default_slice_budget(serve_args.default_slice_budget);
     let registry = AxToolRegistry::wave3();
     mcp::serve_mcp_pool_stdio(&pool, &registry)
 }

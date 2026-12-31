@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -32,7 +32,7 @@ use crate::types::{
 };
 
 /// Safe baseline environment keys allowed to propagate into scrubbed child `LSP` processes.
-const SAFE_BASELINE_ENV_KEYS: [&str; 11] = [
+const SAFE_BASELINE_ENV_KEYS: [&str; 12] = [
     "PATH",
     "HOME",
     "USER",
@@ -44,6 +44,7 @@ const SAFE_BASELINE_ENV_KEYS: [&str; 11] = [
     "RUSTUP_HOME",
     "RUSTUP_TOOLCHAIN",
     "CARGO_HOME",
+    "CARGO_NET_OFFLINE",
 ];
 
 /// Validated system language-server binary paired with its invoked basename for `argv[0]`.
@@ -88,6 +89,20 @@ pub const fn lsp_language_id(lang: LanguageId) -> &'static str {
     }
 }
 
+/// Returns `true` when explicit OS sandboxing (`--sandboxed` or `AX_SANDBOXED=1`/`true`) is active.
+#[must_use]
+pub fn effective_is_sandboxed(ctx: &WorkspaceContext) -> bool {
+    if ctx.is_sandboxed() {
+        return true;
+    }
+    ctx.effective_env_var("AX_SANDBOXED").is_some_and(|raw| {
+        raw.to_str().is_some_and(|val| {
+            let trimmed = val.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+    })
+}
+
 /// Computes the effective [`LspTrustMode`] for `ctx` without interactive prompts.
 ///
 /// Defaults strictly to [`LspTrustMode::Untrusted`]. Escalates to
@@ -95,7 +110,7 @@ pub const fn lsp_language_id(lang: LanguageId) -> &'static str {
 /// `AX_LSP_TRUST=trusted`, `--sandboxed`, or `AX_SANDBOXED=1` is explicitly active.
 #[must_use]
 pub fn effective_lsp_trust_mode(ctx: &WorkspaceContext) -> LspTrustMode {
-    if ctx.lsp_trust() == LspTrustMode::Trusted || ctx.is_sandboxed() {
+    if ctx.lsp_trust() == LspTrustMode::Trusted || effective_is_sandboxed(ctx) {
         return LspTrustMode::Trusted;
     }
 
@@ -107,16 +122,37 @@ pub fn effective_lsp_trust_mode(ctx: &WorkspaceContext) -> LspTrustMode {
         return LspTrustMode::Trusted;
     }
 
-    if let Some(raw_sandboxed) = ctx.effective_env_var("AX_SANDBOXED")
-        && raw_sandboxed.to_str().is_some_and(|val| {
-            let trimmed = val.trim();
-            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-        })
-    {
-        return LspTrustMode::Trusted;
-    }
-
     LspTrustMode::Untrusted
+}
+
+/// Returns `true` when `tsc --version` stdout advertises TypeScript major version `>= 7`
+/// (e.g. `"Version 7.1.2\n"` or `"Version 10.0.0"`), which ships native Go `--lsp --stdio`.
+#[must_use]
+pub fn is_typescript_native_lsp_version(version_stdout: &str) -> bool {
+    for line in version_stdout.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok.eq_ignore_ascii_case("version")
+                && let Some(ver_tok) = tokens.next()
+                && let Some(major_str) = ver_tok.split('.').next()
+                && let Ok(major) = major_str.trim_start_matches(['v', 'V']).parse::<u32>()
+            {
+                return major >= 7;
+            }
+        }
+    }
+    false
+}
+
+fn is_native_ts_compiler_basename(invoked_name: &OsStr) -> bool {
+    let Some(raw) = invoked_name.to_str() else {
+        return false;
+    };
+    let stem = raw
+        .rsplit_once('.')
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("cmd"))
+        .map_or(raw, |(base, _)| base);
+    stem.eq_ignore_ascii_case("tsgo") || stem.eq_ignore_ascii_case("tsc")
 }
 
 /// Returns the command-line arguments passed when spawning the language server for `lang`.
@@ -136,13 +172,43 @@ pub fn lsp_server_args(lang: LanguageId, trust_mode: LspTrustMode) -> Vec<&'stat
     }
 }
 
+/// Returns the command-line arguments passed when spawning a resolved [`TrustedExecutable`],
+/// dispatching `["--lsp", "--stdio"]` when TypeScript 7+ `tsgo` or `tsc` is selected.
+#[must_use]
+pub fn lsp_server_args_for_executable(
+    lang: LanguageId,
+    trust_mode: LspTrustMode,
+    invoked_name: &OsStr,
+) -> Vec<&'static str> {
+    if matches!(
+        lang,
+        LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript
+    ) && is_native_ts_compiler_basename(invoked_name)
+    {
+        return vec!["--lsp", "--stdio"];
+    }
+    lsp_server_args(lang, trust_mode)
+}
+
 /// Constructs language-specific `LSP` `initializationOptions`.
 ///
 /// Enforces code-execution lockdown in [`LspTrustMode::Untrusted`] mode and enables
 /// sandboxed macro/build-script expansion in [`LspTrustMode::Trusted`] mode.
 #[must_use]
 pub fn lsp_initialization_options(lang: LanguageId, trust_mode: LspTrustMode) -> Value {
-    match (lang, trust_mode) {
+    lsp_initialization_options_with_sandbox(lang, trust_mode, false)
+}
+
+/// Constructs language-specific `LSP` `initializationOptions` with explicit `sandboxed`
+/// network-isolation awareness (injecting `--offline` for `rust-analyzer` `cargo metadata`
+/// inside `--unshare-net` sandboxes).
+#[must_use]
+pub fn lsp_initialization_options_with_sandbox(
+    lang: LanguageId,
+    trust_mode: LspTrustMode,
+    sandboxed: bool,
+) -> Value {
+    let mut opts = match (lang, trust_mode) {
         (LanguageId::Rust, LspTrustMode::Untrusted) => json!({
             "cargo": {
                 "buildScripts": { "enable": false },
@@ -178,7 +244,16 @@ pub fn lsp_initialization_options(lang: LanguageId, trust_mode: LspTrustMode) ->
             "queryDriver": ""
         }),
         _ => json!({}),
+    };
+
+    if lang == LanguageId::Rust
+        && sandboxed
+        && let Some(cargo_obj) = opts.get_mut("cargo").and_then(Value::as_object_mut)
+    {
+        cargo_obj.insert("extraArgs".to_owned(), json!(["--offline"]));
     }
+
+    opts
 }
 
 /// Returns `true` if `key` matches any secret/credential denylist pattern that MUST
@@ -237,7 +312,60 @@ pub fn resolve_trusted_lsp_executable(
     ctx: &WorkspaceContext,
     lang: LanguageId,
 ) -> Result<Option<TrustedExecutable>, AxError> {
+    if matches!(
+        lang,
+        LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript
+    ) {
+        if let Some(tsgo) = resolve_trusted_executable_on_path(ctx, "tsgo")? {
+            return Ok(Some(tsgo));
+        }
+        if let Some(tsc) = resolve_trusted_executable_on_path(ctx, "tsc")?
+            && probe_trusted_tsc_supports_native_lsp(ctx, &tsc)
+        {
+            return Ok(Some(tsc));
+        }
+        return resolve_trusted_executable_on_path(ctx, "typescript-language-server");
+    }
     resolve_trusted_executable_on_path(ctx, canonical_lsp_server_name(lang))
+}
+
+fn probe_trusted_tsc_supports_native_lsp(ctx: &WorkspaceContext, exe: &TrustedExecutable) -> bool {
+    static TSC_NATIVE_LSP_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, bool>>> = OnceLock::new();
+    let cache = TSC_NATIVE_LSP_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&cached) = guard.get(&exe.canonical_binary) {
+            return cached;
+        }
+    }
+
+    let scrubbed_env = build_scrubbed_lsp_env(ctx);
+    let mut cmd = Command::new(&exe.canonical_binary);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.arg0(&exe.invoked_name);
+    }
+    let supported = cmd
+        .arg("--version")
+        .env_clear()
+        .envs(&scrubbed_env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && is_typescript_native_lsp_version(&String::from_utf8_lossy(&out.stdout))
+        });
+
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(exe.canonical_binary.clone(), supported);
+    supported
 }
 
 /// Resolves `binary_name` strictly from trusted non-repo system `PATH` directories,
@@ -362,6 +490,73 @@ fn has_relative_traversal(path: &Path) -> bool {
         .any(|comp| matches!(comp, Component::CurDir | Component::ParentDir))
 }
 
+/// Default Linux user-namespace `overflowuid` (`nobody`, `65534`) assigned by the kernel to
+/// unmapped host UIDs (such as host `root` `uid=0` owning `/usr/bin`) inside unprivileged
+/// user namespaces (`bwrap`, rootless Podman/Docker, Flatpak).
+const DEFAULT_LINUX_OVERFLOW_UID: u32 = 65_534;
+
+/// Pure parser inspecting `/proc/self/uid_map` and `/proc/sys/kernel/overflowuid`.
+///
+/// Returns `Some(overflow_uid)` **only** when `/proc/self/uid_map` contains at least one valid
+/// mapping row (`inside_start outside_start length`) and UID `0` is **not** mapped inside the
+/// current user namespace (i.e. no row satisfies `inside_start == 0 && length > 0`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[must_use]
+pub(crate) fn parse_unprivileged_userns_overflow_uid(
+    uid_map_text: &str,
+    overflow_uid_text: Option<&str>,
+) -> Option<u32> {
+    let mut saw_row = false;
+    for raw_line in uid_map_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let inside_start: u64 = parts.next()?.parse().ok()?;
+        let _outside_start: u64 = parts.next()?.parse().ok()?;
+        let length: u64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        saw_row = true;
+        if inside_start == 0 && length > 0 {
+            return None;
+        }
+    }
+
+    if !saw_row {
+        return None;
+    }
+
+    let overflow_uid = overflow_uid_text
+        .and_then(|txt| txt.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_LINUX_OVERFLOW_UID);
+    Some(overflow_uid)
+}
+
+#[cfg(target_os = "linux")]
+fn unprivileged_userns_overflow_uid() -> Option<u32> {
+    static CACHED_OVERFLOW_UID: OnceLock<Option<u32>> = OnceLock::new();
+    *CACHED_OVERFLOW_UID.get_or_init(|| {
+        let proc_dir =
+            cap_std::fs::Dir::open_ambient_dir("/proc", cap_std::ambient_authority()).ok()?;
+        let uid_map = proc_dir.read_to_string("self/uid_map").ok()?;
+        let overflow = proc_dir.read_to_string("sys/kernel/overflowuid").ok();
+        parse_unprivileged_userns_overflow_uid(&uid_map, overflow.as_deref())
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+const fn unprivileged_userns_overflow_uid() -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn is_trusted_owner_uid(owner_uid: u32, euid: u32) -> bool {
+    owner_uid == 0 || owner_uid == euid || unprivileged_userns_overflow_uid() == Some(owner_uid)
+}
+
 fn validate_trusted_dir(dir: &Path, canonical_repo: &Path) -> Option<PathBuf> {
     if dir.as_os_str().is_empty() || !dir.is_absolute() || has_relative_traversal(dir) {
         return None;
@@ -373,8 +568,7 @@ fn validate_trusted_dir(dir: &Path, canonical_repo: &Path) -> Option<PathBuf> {
 
         let raw_meta = std::fs::symlink_metadata(dir).ok()?;
         let euid = rustix::process::geteuid().as_raw();
-        let raw_uid = raw_meta.uid();
-        if raw_uid != 0 && raw_uid != euid {
+        if !is_trusted_owner_uid(raw_meta.uid(), euid) {
             return None;
         }
         if !raw_meta.file_type().is_symlink() && (raw_meta.mode() & 0o002) != 0 {
@@ -400,8 +594,7 @@ fn validate_trusted_dir(dir: &Path, canonical_repo: &Path) -> Option<PathBuf> {
             return None;
         }
         let euid = rustix::process::geteuid().as_raw();
-        let owner_uid = meta.uid();
-        if owner_uid != 0 && owner_uid != euid {
+        if !is_trusted_owner_uid(meta.uid(), euid) {
             return None;
         }
     }
@@ -424,8 +617,7 @@ fn validate_trusted_executable(
         use std::os::unix::fs::MetadataExt as _;
 
         let euid = rustix::process::geteuid().as_raw();
-        let link_uid = link_meta.uid();
-        if link_uid != 0 && link_uid != euid {
+        if !is_trusted_owner_uid(link_meta.uid(), euid) {
             return None;
         }
         if !link_meta.file_type().is_symlink() && (link_meta.mode() & 0o002) != 0 {
@@ -457,13 +649,13 @@ fn validate_trusted_executable(
     {
         use std::os::unix::fs::MetadataExt as _;
 
-        // Must be executable, non-world-writable, and owned by root or effective UID.
+        // Must be executable, non-world-writable, and owned by root, effective UID,
+        // or unprivileged user-namespace overflowuid when UID 0 is unmapped.
         if (target_meta.mode() & 0o111) == 0 || (target_meta.mode() & 0o002) != 0 {
             return None;
         }
         let euid = rustix::process::geteuid().as_raw();
-        let owner_uid = target_meta.uid();
-        if owner_uid != 0 && owner_uid != euid {
+        if !is_trusted_owner_uid(target_meta.uid(), euid) {
             return None;
         }
     }
@@ -515,8 +707,12 @@ impl LspSession {
         };
 
         let trust_mode = effective_lsp_trust_mode(ctx);
-        let scrubbed_env = build_scrubbed_lsp_env(ctx);
-        let args = lsp_server_args(lang, trust_mode);
+        let sandboxed = effective_is_sandboxed(ctx);
+        let mut scrubbed_env = build_scrubbed_lsp_env(ctx);
+        if sandboxed && lang == LanguageId::Rust {
+            scrubbed_env.insert(OsString::from("CARGO_NET_OFFLINE"), OsString::from("true"));
+        }
+        let args = lsp_server_args_for_executable(lang, trust_mode, &exe.invoked_name);
         let canonical_repo = canonicalize_repo_root(ctx);
 
         let mut cmd = Command::new(&exe.canonical_binary);
@@ -544,7 +740,7 @@ impl LspSession {
 
         let mut client = LspJsonRpcClient::from_child(child, init_timeout, request_timeout)?;
         let root_uri = path_to_file_uri(&canonical_repo);
-        let init_options = lsp_initialization_options(lang, trust_mode);
+        let init_options = lsp_initialization_options_with_sandbox(lang, trust_mode, sandboxed);
 
         let init_params = json!({
             "processId": std::process::id(),
@@ -558,6 +754,9 @@ impl LspSession {
             }],
             "initializationOptions": init_options,
             "capabilities": {
+                "window": {
+                    "workDoneProgress": true
+                },
                 "textDocument": {
                     "callHierarchy": { "dynamicRegistration": false },
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
@@ -566,6 +765,9 @@ impl LspSession {
                 },
                 "workspace": {
                     "symbol": { "dynamicRegistration": false }
+                },
+                "experimental": {
+                    "serverStatusNotification": true
                 }
             }
         });
@@ -746,6 +948,59 @@ impl LspSession {
         Ok(short_match)
     }
 
+    fn prepare_call_hierarchy_with_quiescence(
+        &mut self,
+        uri: &str,
+        line: u32,
+        character: u32,
+        lang: LanguageId,
+    ) -> Result<Vec<CallHierarchyItem>, AxError> {
+        let init_budget = self.client.init_timeout();
+        let wait_start = Instant::now();
+        let needs_quiescence = lang == LanguageId::Rust || self.client.expects_quiescence_signals();
+        if needs_quiescence {
+            let _ = self.client.wait_for_quiescence(init_budget)?;
+        }
+
+        let timeout = self.client.request_timeout();
+        let prepare_params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character }
+        });
+        let prepared = self.client.send_request(
+            "textDocument/prepareCallHierarchy",
+            &prepare_params,
+            timeout,
+        )?;
+
+        let mut items = parse_call_hierarchy_items(&prepared);
+        if items.is_empty() && needs_quiescence {
+            const BACKOFF_MS: [u64; 4] = [40, 80, 160, 320];
+            for step_ms in BACKOFF_MS {
+                let remaining_init = init_budget.saturating_sub(wait_start.elapsed());
+                if remaining_init.is_zero() {
+                    break;
+                }
+                let backoff = Duration::from_millis(step_ms).min(remaining_init);
+                self.client.pump_events_for(backoff)?;
+                let post_backoff_rem = init_budget.saturating_sub(wait_start.elapsed());
+                if !post_backoff_rem.is_zero() && !self.client.is_quiescent() {
+                    let _ = self.client.wait_for_quiescence(post_backoff_rem)?;
+                }
+                let retry_resp = self.client.send_request(
+                    "textDocument/prepareCallHierarchy",
+                    &prepare_params,
+                    timeout,
+                )?;
+                items = parse_call_hierarchy_items(&retry_resp);
+                if !items.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(items)
+    }
+
     fn call_edges(
         &mut self,
         ctx: &WorkspaceContext,
@@ -755,18 +1010,9 @@ impl LspSession {
         self.remember_symbol(focal);
         let uri = self.ensure_document_open(ctx, &focal.path, focal.language)?;
         let (line, character) = locate_symbol_position(ctx, focal);
+        let items =
+            self.prepare_call_hierarchy_with_quiescence(&uri, line, character, focal.language)?;
         let timeout = self.client.request_timeout();
-
-        let prepared = self.client.send_request(
-            "textDocument/prepareCallHierarchy",
-            &json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": line, "character": character }
-            }),
-            timeout,
-        )?;
-
-        let items = parse_call_hierarchy_items(&prepared);
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -794,12 +1040,12 @@ impl LspSession {
                     let outgoing: Vec<CallHierarchyOutgoingCall> =
                         serde_json::from_value(out_resp).unwrap_or_default();
                     for call in outgoing {
-                        let target_sym =
-                            self.register_hierarchy_item(ctx, focal.language, &call.to);
-                        let to_name = target_sym.as_ref().map_or_else(
-                            || hierarchy_display_name(&call.to),
-                            |s| s.qualified_name.clone(),
-                        );
+                        let Some(target_sym) =
+                            self.register_hierarchy_item(ctx, focal.language, &call.to)
+                        else {
+                            continue;
+                        };
+                        let to_name = target_sym.qualified_name;
                         if to_name != focal.qualified_name
                             && dedup.insert((focal.qualified_name.clone(), to_name.clone()))
                         {
@@ -829,12 +1075,12 @@ impl LspSession {
                     let incoming: Vec<CallHierarchyIncomingCall> =
                         serde_json::from_value(in_resp).unwrap_or_default();
                     for call in incoming {
-                        let caller_sym =
-                            self.register_hierarchy_item(ctx, focal.language, &call.from);
-                        let from_name = caller_sym.as_ref().map_or_else(
-                            || hierarchy_display_name(&call.from),
-                            |s| s.qualified_name.clone(),
-                        );
+                        let Some(caller_sym) =
+                            self.register_hierarchy_item(ctx, focal.language, &call.from)
+                        else {
+                            continue;
+                        };
+                        let from_name = caller_sym.qualified_name;
                         if from_name != focal.qualified_name
                             && dedup.insert((from_name.clone(), focal.qualified_name.clone()))
                         {
@@ -865,6 +1111,10 @@ impl LspSession {
         focal: &ResolvedSemanticSymbol,
     ) -> Result<Vec<TypeStubRecord>, AxError> {
         let uri = self.ensure_document_open(ctx, &focal.path, focal.language)?;
+        if focal.language == LanguageId::Rust || self.client.expects_quiescence_signals() {
+            let init_budget = self.client.init_timeout();
+            let _ = self.client.wait_for_quiescence(init_budget)?;
+        }
         let type_positions = extract_signature_type_positions(ctx, focal);
         let timeout = self.client.request_timeout();
         let mut stubs = Vec::new();
@@ -919,10 +1169,35 @@ impl LspSession {
 
     fn remember_symbol(&mut self, sym: &ResolvedSemanticSymbol) {
         self.known_symbols
-            .insert(sym.qualified_name.clone(), sym.clone());
+            .entry(sym.qualified_name.clone())
+            .or_insert_with(|| sym.clone());
+        let path_qualified = format!("{}::{}", sym.path.as_str(), sym.name);
+        self.known_symbols
+            .entry(path_qualified)
+            .or_insert_with(|| sym.clone());
         self.known_symbols
             .entry(sym.name.clone())
             .or_insert_with(|| sym.clone());
+    }
+
+    fn disambiguate_qualified_name(
+        &self,
+        rel_path: &RelPath,
+        range: LineRange,
+        raw_qualified: String,
+    ) -> String {
+        if let Some(existing) = self.known_symbols.get(&raw_qualified)
+            && (existing.path != *rel_path || existing.range != range)
+        {
+            let with_path = format!("{}::{raw_qualified}", rel_path.as_str());
+            if let Some(existing_path_key) = self.known_symbols.get(&with_path)
+                && (existing_path_key.path != *rel_path || existing_path_key.range != range)
+            {
+                return format!("{with_path}@L{}", range.start_line);
+            }
+            return with_path;
+        }
+        raw_qualified
     }
 
     fn register_hierarchy_item(
@@ -935,15 +1210,17 @@ impl LspSession {
         let lang = language_from_rel_path(&rel_path).unwrap_or(fallback_lang);
         let raw_range = item.range.to_line_range();
         let qualified = hierarchy_display_name(item);
-        let resolved = enrich_lsp_symbol(
+        let mut resolved = enrich_lsp_symbol(
             ctx,
-            rel_path,
+            rel_path.clone(),
             lang,
             item.name.clone(),
             qualified,
             map_lsp_symbol_kind(item.kind),
             raw_range,
         );
+        resolved.qualified_name =
+            self.disambiguate_qualified_name(&rel_path, resolved.range, resolved.qualified_name);
         self.remember_symbol(&resolved);
         Some(resolved)
     }
@@ -1394,6 +1671,38 @@ fn extract_signature_line(content: &str, line_1based: u32) -> Option<String> {
         .filter(|line| !line.is_empty())
 }
 
+fn is_pure_comment_or_attr_line(trimmed: &str, lang: LanguageId) -> bool {
+    match lang {
+        LanguageId::Rust => {
+            trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("#[")
+        }
+        LanguageId::Python => trimmed.starts_with('#'),
+        LanguageId::Haskell => trimmed.starts_with("--"),
+        LanguageId::Clojure => trimmed.starts_with(';'),
+        LanguageId::Go
+        | LanguageId::TypeScript
+        | LanguageId::Tsx
+        | LanguageId::JavaScript
+        | LanguageId::C
+        | LanguageId::Cpp => trimmed.starts_with("//") || trimmed.starts_with("/*"),
+    }
+}
+
+fn strip_line_comment(line: &str, lang: LanguageId) -> &str {
+    match lang {
+        LanguageId::Python => line.split('#').next().unwrap_or(line),
+        LanguageId::Haskell => line.split("--").next().unwrap_or(line),
+        LanguageId::Clojure => line.split(';').next().unwrap_or(line),
+        LanguageId::Rust
+        | LanguageId::Go
+        | LanguageId::TypeScript
+        | LanguageId::Tsx
+        | LanguageId::JavaScript
+        | LanguageId::C
+        | LanguageId::Cpp => line.split("//").next().unwrap_or(line),
+    }
+}
+
 fn locate_symbol_position(ctx: &WorkspaceContext, focal: &ResolvedSemanticSymbol) -> (u32, u32) {
     let line_0 = focal.range.start_line.saturating_sub(1);
     let Ok(ReadOutcome::Utf8Text { content, .. }) = ctx.workspace().read_utf8(&focal.path) else {
@@ -1402,23 +1711,28 @@ fn locate_symbol_position(ctx: &WorkspaceContext, focal: &ResolvedSemanticSymbol
 
     let start_idx = usize::try_from(line_0).unwrap_or(0);
     let end_idx = usize::try_from(focal.range.end_line.saturating_sub(1)).unwrap_or(start_idx);
+    let window = end_idx.saturating_sub(start_idx).saturating_add(1).min(64);
 
-    for (offset, line_text) in content
-        .lines()
-        .enumerate()
-        .skip(start_idx)
-        .take(end_idx.saturating_sub(start_idx).saturating_add(1).min(8))
-    {
-        if let Some(byte_col) = line_text.find(focal.name.as_str()) {
+    let mut fallback: Option<(u32, u32)> = None;
+    for (offset, line_text) in content.lines().enumerate().skip(start_idx).take(window) {
+        let code_part = strip_line_comment(line_text, focal.language);
+        if let Some(byte_col) = code_part.find(focal.name.as_str()) {
             let utf16_col = line_text[..byte_col].encode_utf16().count();
             let line_u32 = u32::try_from(offset).unwrap_or(line_0);
             let col_u32 = u32::try_from(utf16_col).unwrap_or(0);
-            return (line_u32, col_u32);
+            if !is_pure_comment_or_attr_line(line_text.trim_start(), focal.language) {
+                return (line_u32, col_u32);
+            }
+            if fallback.is_none() {
+                fallback = Some((line_u32, col_u32));
+            }
         }
     }
 
-    (line_0, 0)
+    fallback.unwrap_or((line_0, 0))
 }
+
+const MAX_SIGNATURE_SCAN_LINES: usize = 12;
 
 fn extract_signature_type_positions(
     ctx: &WorkspaceContext,
@@ -1427,17 +1741,106 @@ fn extract_signature_type_positions(
     let Ok(ReadOutcome::Utf8Text { content, .. }) = ctx.workspace().read_utf8(&focal.path) else {
         return Vec::new();
     };
-    let line_0 = focal.range.start_line.saturating_sub(1);
-    let Ok(line_idx) = usize::try_from(line_0) else {
-        return Vec::new();
-    };
-    let Some(line_text) = content.lines().nth(line_idx) else {
-        return Vec::new();
-    };
+    extract_signature_type_positions_from_source(&content, focal.language, focal.range, &focal.name)
+}
 
-    // Scan PascalCase type tokens on the signature line (after `(` or `:`).
+pub(crate) fn extract_signature_type_positions_from_source(
+    content: &str,
+    language: LanguageId,
+    range: LineRange,
+    focal_name: &str,
+) -> Vec<(u32, u32)> {
+    let start_line_0 = range.start_line.saturating_sub(1);
+    let end_line_0 = range.end_line.saturating_sub(1).max(start_line_0);
+    let Ok(start_idx) = usize::try_from(start_line_0) else {
+        return Vec::new();
+    };
+    let end_idx = usize::try_from(end_line_0).unwrap_or(start_idx);
+    let max_lines = end_idx
+        .saturating_sub(start_idx)
+        .saturating_add(1)
+        .min(MAX_SIGNATURE_SCAN_LINES);
+
     let mut positions = Vec::new();
-    let mut chars = line_text.char_indices().peekable();
+    let mut paren_depth = 0_usize;
+    let mut saw_open_paren = false;
+
+    for (line_idx, raw_line) in content.lines().enumerate().skip(start_idx).take(max_lines) {
+        if is_pure_comment_or_attr_line(raw_line.trim_start(), language) {
+            continue;
+        }
+        let code_line = strip_line_comment(raw_line, language);
+        let stop_after_pos = find_signature_terminator_byte(
+            code_line,
+            language,
+            &mut paren_depth,
+            &mut saw_open_paren,
+        );
+        let sig_prefix = stop_after_pos
+            .and_then(|idx| code_line.get(..idx))
+            .unwrap_or(code_line);
+        let Ok(line_u32) = u32::try_from(line_idx) else {
+            break;
+        };
+        collect_pascal_case_positions(sig_prefix, line_u32, focal_name, &mut positions);
+        if stop_after_pos.is_some() {
+            break;
+        }
+    }
+
+    positions
+}
+
+fn find_signature_terminator_byte(
+    code_line: &str,
+    language: LanguageId,
+    paren_depth: &mut usize,
+    saw_open_paren: &mut bool,
+) -> Option<usize> {
+    let bytes = code_line.as_bytes();
+    let is_brace_lang = !matches!(
+        language,
+        LanguageId::Python | LanguageId::Haskell | LanguageId::Clojure
+    );
+
+    for (byte_idx, ch) in code_line.char_indices() {
+        match ch {
+            '(' | '[' => {
+                if ch == '(' {
+                    *saw_open_paren = true;
+                }
+                *paren_depth = paren_depth.saturating_add(1);
+            }
+            ')' | ']' => {
+                *paren_depth = paren_depth.saturating_sub(1);
+            }
+            '{' if *paren_depth == 0 && is_brace_lang => return Some(byte_idx),
+            ';' if *paren_depth == 0 && *saw_open_paren && is_brace_lang => return Some(byte_idx),
+            ':' if *paren_depth == 0 && *saw_open_paren && language == LanguageId::Python => {
+                return Some(byte_idx);
+            }
+            '=' if *paren_depth == 0 && language == LanguageId::Haskell => {
+                let prev = byte_idx.checked_sub(1).and_then(|i| bytes.get(i)).copied();
+                let next = bytes.get(byte_idx.saturating_add(1)).copied();
+                let is_operator = matches!(prev, Some(b'=' | b'/' | b'<' | b'>'))
+                    || matches!(next, Some(b'>' | b'='));
+                if !is_operator {
+                    return Some(byte_idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn collect_pascal_case_positions(
+    sig_prefix: &str,
+    line_u32: u32,
+    focal_name: &str,
+    positions: &mut Vec<(u32, u32)>,
+) {
+    let mut chars = sig_prefix.char_indices().peekable();
     while let Some((start_byte, ch)) = chars.next() {
         if ch.is_ascii_uppercase() {
             let mut end_byte = start_byte.saturating_add(ch.len_utf8());
@@ -1449,16 +1852,15 @@ fn extract_signature_type_positions(
                     break;
                 }
             }
-            let ident = &line_text[start_byte..end_byte];
-            if ident != focal.name && ident.len() > 1 {
-                let utf16_col = line_text[..start_byte].encode_utf16().count();
+            let ident = &sig_prefix[start_byte..end_byte];
+            if ident != focal_name && ident.len() > 1 {
+                let utf16_col = sig_prefix[..start_byte].encode_utf16().count();
                 if let Ok(col_u32) = u32::try_from(utf16_col) {
-                    positions.push((line_0, col_u32));
+                    positions.push((line_u32, col_u32));
                 }
             }
         }
     }
-    positions
 }
 
 fn extract_type_stub_at(
@@ -2074,6 +2476,505 @@ done
         assert!(child_env.contains("RUSTUP_TOOLCHAIN=stable-x86_64-unknown-linux-gnu"));
         assert!(!child_env.contains("GITHUB_TOKEN"));
         assert!(!child_env.contains("AWS_SECRET_ACCESS_KEY"));
+        Ok(())
+    }
+
+    #[test]
+    fn userns_overflow_uid_parser_distinguishes_bare_metal_from_bwrap() {
+        // Bare-metal / host namespace: UID 0 is mapped -> None.
+        assert_eq!(
+            super::parse_unprivileged_userns_overflow_uid(
+                "         0          0 4294967295\n",
+                Some("65534\n"),
+            ),
+            None
+        );
+        // Multi-row map that includes UID 0 on row 2 -> None.
+        assert_eq!(
+            super::parse_unprivileged_userns_overflow_uid(
+                "      1000       1000          1\n         0     100000          1\n",
+                Some("65534\n"),
+            ),
+            None
+        );
+        // Unprivileged `bwrap` / rootless user namespace: UID 0 unmapped -> Some(65534).
+        assert_eq!(
+            super::parse_unprivileged_userns_overflow_uid(
+                "      1000       1000          1\n",
+                Some("65534\n"),
+            ),
+            Some(65_534)
+        );
+        assert_eq!(
+            super::parse_unprivileged_userns_overflow_uid(
+                "      1000       1000          1\n",
+                None,
+            ),
+            Some(65_534)
+        );
+        // Custom kernel overflowuid value respected.
+        assert_eq!(
+            super::parse_unprivileged_userns_overflow_uid(
+                "      1000       1000          1\n",
+                Some("65530\n"),
+            ),
+            Some(65_530)
+        );
+        // Empty or malformed uid_map fails closed to None.
+        assert_eq!(
+            super::parse_unprivileged_userns_overflow_uid("", Some("65534\n")),
+            None
+        );
+        assert_eq!(
+            super::parse_unprivileged_userns_overflow_uid("malformed row\n", Some("65534\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn rust_sandboxed_mode_enables_offline_cargo_env_and_init_options()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut env = BTreeMap::new();
+        env.insert(OsString::from("CARGO_NET_OFFLINE"), OsString::from("true"));
+        let ctx = WorkspaceContext::builder(tmp.path())
+            .with_sandboxed(true)
+            .with_env_overrides(env)
+            .build()?;
+
+        assert!(super::effective_is_sandboxed(&ctx));
+        let scrubbed = build_scrubbed_lsp_env(&ctx);
+        assert_eq!(
+            scrubbed.get(std::ffi::OsStr::new("CARGO_NET_OFFLINE")),
+            Some(&OsString::from("true"))
+        );
+
+        let sandboxed_opts = super::lsp_initialization_options_with_sandbox(
+            LanguageId::Rust,
+            LspTrustMode::Trusted,
+            true,
+        );
+        assert_eq!(
+            sandboxed_opts["cargo"]["extraArgs"],
+            serde_json::json!(["--offline"])
+        );
+        assert_eq!(
+            sandboxed_opts["cargo"]["buildScripts"]["enable"],
+            serde_json::json!(true)
+        );
+
+        let non_sandboxed_opts = super::lsp_initialization_options_with_sandbox(
+            LanguageId::Rust,
+            LspTrustMode::Trusted,
+            false,
+        );
+        assert!(non_sandboxed_opts["cargo"].get("extraArgs").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn multiline_rust_signature_extracts_all_parameter_and_return_type_positions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let src = "\
+/// Computes a causal slice across workspace crates.
+#[must_use]
+pub fn compute_multiline_slice(
+    ctx: &WorkspaceContext,
+    request: SliceRequest,
+    policy: BudgetPolicy,
+) -> Result<SliceBundle, AxError> {
+    let body_local: IgnoredBodyType = IgnoredBodyType::new();
+    Ok(SliceBundle::from(body_local))
+}
+";
+        let range = crate::types::LineRange::new(1, 10)?;
+        let positions = super::extract_signature_type_positions_from_source(
+            src,
+            LanguageId::Rust,
+            range,
+            "compute_multiline_slice",
+        );
+
+        let lines: Vec<&str> = src.lines().collect();
+        let extracted_idents: Vec<String> = positions
+            .iter()
+            .map(|&(line_0, col_0)| {
+                let line = lines[usize::try_from(line_0).unwrap_or(0)];
+                let start = usize::try_from(col_0).unwrap_or(0);
+                line[start..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            })
+            .collect();
+
+        assert!(extracted_idents.contains(&"WorkspaceContext".to_owned()));
+        assert!(extracted_idents.contains(&"SliceRequest".to_owned()));
+        assert!(extracted_idents.contains(&"BudgetPolicy".to_owned()));
+        assert!(extracted_idents.contains(&"Result".to_owned()));
+        assert!(extracted_idents.contains(&"SliceBundle".to_owned()));
+        assert!(extracted_idents.contains(&"AxError".to_owned()));
+        assert!(
+            !extracted_idents.contains(&"IgnoredBodyType".to_owned()),
+            "body statement types after opening '{{' must not be extracted: {extracted_idents:?}"
+        );
+        assert!(
+            !extracted_idents.contains(&"Computes".to_owned()),
+            "doc-comment prose words must not be extracted: {extracted_idents:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cold_rust_analyzer_quiescence_and_progress_gate_before_call_hierarchy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = tempfile::tempdir()?;
+        let safe_bin = tempfile::tempdir()?;
+        make_trusted_dir(safe_bin.path())?;
+
+        std::fs::create_dir_all(repo.path().join("src"))?;
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            "pub fn helper() -> u32 {\n    7\n}\npub fn entry() -> u32 {\n    helper()\n}\n",
+        )?;
+
+        let canonical_repo = std::fs::canonicalize(repo.path())?;
+        let file_uri =
+            crate::semantic::lsp_protocol::path_to_file_uri(&canonical_repo.join("src/lib.rs"));
+
+        // Mock cold `rust-analyzer` that emits `window/workDoneProgress/create`, `$/progress`
+        // (`begin` -> `end`), and `experimental/serverStatus` (`quiescent: false` -> `true`)
+        // after `didOpen`, returning empty call hierarchy if queried before quiescence!
+        let script = format!(
+            r#"#!/bin/sh
+PATH="/usr/bin:/bin:$PATH"
+quiescent=0
+send_msg() {{
+    out_body="$1"
+    out_len=$(printf '%s' "$out_body" | wc -c | tr -d ' ')
+    printf 'Content-Length: %s\r\n\r\n%s' "$out_len" "$out_body"
+}}
+while IFS= read -r header; do
+    header=$(printf '%s' "$header" | tr -d '\r')
+    case "$header" in
+        Content-Length:*)
+            len=$(printf '%s' "$header" | cut -d: -f2 | tr -d ' ')
+            ;;
+        "")
+            if [ -n "$len" ]; then
+                body=$(dd bs=1 count="$len" 2>/dev/null)
+                len=""
+                case "$body" in
+                    *'"method":"initialize"'*)
+                        id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"serverInfo":{{"name":"rust-analyzer"}},"capabilities":{{"callHierarchyProvider":true}}}}}}'
+                        ;;
+                    *'"method":"initialized"'*)
+                        send_msg '{{"jsonrpc":"2.0","method":"experimental/serverStatus","params":{{"health":"ok","quiescent":false}}}}'
+                        send_msg '{{"jsonrpc":"2.0","id":99,"method":"window/workDoneProgress/create","params":{{"token":"rustAnalyzer/Indexing"}}}}'
+                        send_msg '{{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"rustAnalyzer/Indexing","value":{{"kind":"begin","title":"Indexing"}}}}}}'
+                        ;;
+                    *'"method":"textDocument/documentSymbol"'*)
+                        id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":[{{"name":"entry","kind":12,"range":{{"start":{{"line":3,"character":0}},"end":{{"line":5,"character":1}}}},"selectionRange":{{"start":{{"line":3,"character":7}},"end":{{"line":3,"character":12}}}}}}]}}'
+                        sleep 0.05
+                        quiescent=1
+                        send_msg '{{"jsonrpc":"2.0","method":"$/progress","params":{{"token":"rustAnalyzer/Indexing","value":{{"kind":"end"}}}}}}'
+                        send_msg '{{"jsonrpc":"2.0","method":"experimental/serverStatus","params":{{"health":"ok","quiescent":true}}}}'
+                        ;;
+                    *'"method":"textDocument/prepareCallHierarchy"'*)
+                        id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        if [ "$quiescent" = "1" ]; then
+                            send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":[{{"name":"entry","kind":12,"uri":"{file_uri}","range":{{"start":{{"line":3,"character":0}},"end":{{"line":5,"character":1}}}},"selectionRange":{{"start":{{"line":3,"character":7}},"end":{{"line":3,"character":12}}}}}}]}}'
+                        else
+                            send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":[]}}'
+                        fi
+                        ;;
+                    *'"method":"callHierarchy/outgoingCalls"'*)
+                        id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":[{{"to":{{"name":"helper","kind":12,"uri":"{file_uri}","range":{{"start":{{"line":0,"character":0}},"end":{{"line":2,"character":1}}}},"selectionRange":{{"start":{{"line":0,"character":7}},"end":{{"line":0,"character":13}}}}}},"fromRanges":[]}}]}}'
+                        ;;
+                    *'"method":"shutdown"'*)
+                        exit 0
+                        ;;
+                esac
+            fi
+            ;;
+    esac
+done
+"#
+        );
+
+        let ra_path = safe_bin.path().join("rust-analyzer");
+        std::fs::write(&ra_path, script)?;
+        make_executable(&ra_path)?;
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            OsString::from("PATH"),
+            std::env::join_paths([safe_bin.path(), Path::new("/usr/bin"), Path::new("/bin")])?,
+        );
+        let ctx = WorkspaceContext::builder(repo.path())
+            .with_sandboxed(true)
+            .with_env_overrides(env)
+            .build()?;
+
+        let backend = HeadlessLspBackend::for_language(LanguageId::Rust);
+        let rel = RelPath::parse("src/lib.rs")?;
+        let focal = backend
+            .resolve_symbol(&ctx, "entry", Some(&rel))?
+            .ok_or("expected cold mock rust-analyzer to resolve entry")?;
+        let edges = backend.call_edges(&ctx, &focal, SliceDirection::Outgoing)?;
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].from_symbol, "entry");
+        assert_eq!(edges[0].to_symbol, "helper");
+        assert_eq!(edges[0].provenance, ProvenanceTier::LspVerified);
+        Ok(())
+    }
+
+    #[test]
+    fn typescript_native_lsp_version_parser_recognizes_v7_and_above() {
+        assert!(super::is_typescript_native_lsp_version("Version 7.1.2\n"));
+        assert!(!super::is_typescript_native_lsp_version("Version 5.8.3\n"));
+        assert!(super::is_typescript_native_lsp_version("Version 10.0.0"));
+        assert!(super::is_typescript_native_lsp_version(
+            "tsgo Version 7.0.0-dev.20260301\n"
+        ));
+        assert!(!super::is_typescript_native_lsp_version("Version 6.9.9"));
+        assert!(!super::is_typescript_native_lsp_version(""));
+        assert_eq!(
+            super::lsp_server_args_for_executable(
+                LanguageId::TypeScript,
+                LspTrustMode::Untrusted,
+                std::ffi::OsStr::new("tsgo"),
+            ),
+            vec!["--lsp", "--stdio"]
+        );
+        assert_eq!(
+            super::lsp_server_args_for_executable(
+                LanguageId::Tsx,
+                LspTrustMode::Untrusted,
+                std::ffi::OsStr::new("tsc"),
+            ),
+            vec!["--lsp", "--stdio"]
+        );
+        assert_eq!(
+            super::lsp_server_args_for_executable(
+                LanguageId::TypeScript,
+                LspTrustMode::Untrusted,
+                std::ffi::OsStr::new("typescript-language-server"),
+            ),
+            vec!["--stdio"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typescript_resolver_prefers_tsgo_and_tsc_v7_and_skips_legacy_tsc_v5()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = tempfile::tempdir()?;
+        let bin_v5 = tempfile::tempdir()?;
+        let bin_v7 = tempfile::tempdir()?;
+        make_trusted_dir(bin_v5.path())?;
+        make_trusted_dir(bin_v7.path())?;
+
+        // 1. Legacy `tsc` 5.8.3 without `typescript-language-server` -> resolves to None.
+        let tsc_v5 = bin_v5.path().join("tsc");
+        std::fs::write(&tsc_v5, "#!/bin/sh\necho 'Version 5.8.3'\n")?;
+        make_executable(&tsc_v5)?;
+
+        let mut env_v5 = BTreeMap::new();
+        env_v5.insert(
+            OsString::from("PATH"),
+            std::env::join_paths([bin_v5.path()])?,
+        );
+        let ctx_v5 = WorkspaceContext::builder(repo.path())
+            .with_env_overrides(env_v5)
+            .build()?;
+        assert_eq!(
+            resolve_trusted_lsp_executable(&ctx_v5, LanguageId::TypeScript)?,
+            None
+        );
+
+        // Adding `typescript-language-server` alongside legacy `tsc` 5.8.3 falls back cleanly.
+        let tsls = bin_v5.path().join("typescript-language-server");
+        std::fs::write(&tsls, "#!/bin/sh\nexit 0\n")?;
+        make_executable(&tsls)?;
+        let fallback_exe = resolve_trusted_lsp_executable(&ctx_v5, LanguageId::TypeScript)?
+            .ok_or("expected fallback to typescript-language-server")?;
+        assert_eq!(
+            fallback_exe.invoked_name,
+            OsString::from("typescript-language-server")
+        );
+
+        // 2. Native `tsc` 7.1.2 resolves directly with `invoked_name == "tsc"`.
+        let tsc_v7 = bin_v7.path().join("tsc");
+        std::fs::write(&tsc_v7, "#!/bin/sh\necho 'Version 7.1.2'\n")?;
+        make_executable(&tsc_v7)?;
+
+        let mut env_v7 = BTreeMap::new();
+        env_v7.insert(
+            OsString::from("PATH"),
+            std::env::join_paths([bin_v7.path()])?,
+        );
+        let ctx_v7 = WorkspaceContext::builder(repo.path())
+            .with_env_overrides(env_v7)
+            .build()?;
+        let native_tsc = resolve_trusted_lsp_executable(&ctx_v7, LanguageId::TypeScript)?
+            .ok_or("expected tsc 7.1.2 to resolve as native LSP")?;
+        assert_eq!(native_tsc.invoked_name, OsString::from("tsc"));
+
+        // 3. `tsgo` takes top precedence ahead of `tsc`.
+        let tsgo = bin_v7.path().join("tsgo");
+        std::fs::write(&tsgo, "#!/bin/sh\nexit 0\n")?;
+        make_executable(&tsgo)?;
+        let top_tsgo = resolve_trusted_lsp_executable(&ctx_v7, LanguageId::JavaScript)?
+            .ok_or("expected tsgo to take top precedence")?;
+        assert_eq!(top_tsgo.invoked_name, OsString::from("tsgo"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn build_stdlib_and_collision_mock_ra_script(
+        lib_uri: &str,
+        alpha_uri: &str,
+        beta_uri: &str,
+        std_drop_uri: &str,
+    ) -> String {
+        format!(
+            r#"#!/bin/sh
+PATH="/usr/bin:/bin:$PATH"
+send_msg() {{
+    out_body="$1"
+    out_len=$(printf '%s' "$out_body" | wc -c | tr -d ' ')
+    printf 'Content-Length: %s\r\n\r\n%s' "$out_len" "$out_body"
+}}
+while IFS= read -r header; do
+    header=$(printf '%s' "$header" | tr -d '\r')
+    case "$header" in
+        Content-Length:*)
+            len=$(printf '%s' "$header" | cut -d: -f2 | tr -d ' ')
+            ;;
+        "")
+            if [ -n "$len" ]; then
+                body=$(dd bs=1 count="$len" 2>/dev/null)
+                len=""
+                case "$body" in
+                    *'"method":"initialize"'*)
+                        id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":{{"capabilities":{{"callHierarchyProvider":true}}}}}}'
+                        ;;
+                    *'"method":"textDocument/documentSymbol"'*)
+                        id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":[{{"name":"entry","kind":12,"range":{{"start":{{"line":2,"character":0}},"end":{{"line":4,"character":1}}}},"selectionRange":{{"start":{{"line":2,"character":7}},"end":{{"line":2,"character":12}}}}}}]}}'
+                        ;;
+                    *'"method":"textDocument/prepareCallHierarchy"'*)
+                        id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        case "$body" in
+                            *"{lib_uri}"*)
+                                send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":[{{"name":"entry","kind":12,"uri":"{lib_uri}","range":{{"start":{{"line":2,"character":0}},"end":{{"line":4,"character":1}}}},"selectionRange":{{"start":{{"line":2,"character":7}},"end":{{"line":2,"character":12}}}}}}]}}'
+                                ;;
+                            *)
+                                send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":[]}}'
+                                ;;
+                        esac
+                        ;;
+                    *'"method":"callHierarchy/outgoingCalls"'*)
+                        id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":[{{"to":{{"name":"drop","kind":12,"uri":"{std_drop_uri}","range":{{"start":{{"line":10,"character":0}},"end":{{"line":12,"character":1}}}},"selectionRange":{{"start":{{"line":10,"character":7}},"end":{{"line":10,"character":11}}}}}},"fromRanges":[]}},{{"to":{{"name":"parse","kind":12,"uri":"{alpha_uri}","range":{{"start":{{"line":0,"character":0}},"end":{{"line":2,"character":1}}}},"selectionRange":{{"start":{{"line":0,"character":7}},"end":{{"line":0,"character":12}}}}}},"fromRanges":[]}},{{"to":{{"name":"parse","kind":12,"uri":"{beta_uri}","range":{{"start":{{"line":0,"character":0}},"end":{{"line":2,"character":1}}}},"selectionRange":{{"start":{{"line":0,"character":7}},"end":{{"line":0,"character":12}}}}}},"fromRanges":[]}}]}}'
+                        ;;
+                    *'"method":"shutdown"'*)
+                        exit 0
+                        ;;
+                    *'"id":'*)
+                        id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+                        send_msg '{{"jsonrpc":"2.0","id":'"$id"',"result":[]}}'
+                        ;;
+                esac
+            fi
+            ;;
+    esac
+done
+"#
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn call_edges_filters_external_stdlib_uris_and_disambiguates_same_named_cross_file_callees()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repo = tempfile::tempdir()?;
+        let external_std = tempfile::tempdir()?;
+        let safe_bin = tempfile::tempdir()?;
+        make_trusted_dir(safe_bin.path())?;
+
+        std::fs::create_dir_all(repo.path().join("src"))?;
+        std::fs::write(
+            repo.path().join("src/alpha.rs"),
+            "pub fn parse() -> u32 {\n    11\n}\n",
+        )?;
+        std::fs::write(
+            repo.path().join("src/beta.rs"),
+            "pub fn parse() -> u32 {\n    22\n}\n",
+        )?;
+        std::fs::write(
+            repo.path().join("src/lib.rs"),
+            "mod alpha;\nmod beta;\npub fn entry() -> u32 {\n    alpha::parse() + beta::parse()\n}\n",
+        )?;
+
+        let canonical_repo = std::fs::canonicalize(repo.path())?;
+        let lib_uri =
+            crate::semantic::lsp_protocol::path_to_file_uri(&canonical_repo.join("src/lib.rs"));
+        let alpha_uri =
+            crate::semantic::lsp_protocol::path_to_file_uri(&canonical_repo.join("src/alpha.rs"));
+        let beta_uri =
+            crate::semantic::lsp_protocol::path_to_file_uri(&canonical_repo.join("src/beta.rs"));
+        let std_drop_uri = crate::semantic::lsp_protocol::path_to_file_uri(
+            &external_std.path().join("core/mem/mod.rs"),
+        );
+
+        let script = build_stdlib_and_collision_mock_ra_script(
+            &lib_uri,
+            &alpha_uri,
+            &beta_uri,
+            &std_drop_uri,
+        );
+
+        let ra_path = safe_bin.path().join("rust-analyzer");
+        std::fs::write(&ra_path, script)?;
+        make_executable(&ra_path)?;
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            OsString::from("PATH"),
+            std::env::join_paths([safe_bin.path(), Path::new("/usr/bin"), Path::new("/bin")])?,
+        );
+        let ctx = WorkspaceContext::builder(repo.path())
+            .with_env_overrides(env)
+            .build()?;
+
+        let backend = HeadlessLspBackend::for_language(LanguageId::Rust);
+        let rel = RelPath::parse("src/lib.rs")?;
+        let focal = backend
+            .resolve_symbol(&ctx, "entry", Some(&rel))?
+            .ok_or("expected entry to resolve")?;
+        let edges = backend.call_edges(&ctx, &focal, SliceDirection::Outgoing)?;
+
+        // External `core::mem::drop` MUST be filtered out; both `src/alpha.rs::parse` and
+        // `src/beta.rs::parse` MUST survive as distinct edges and resolve to their distinct files!
+        assert_eq!(edges.len(), 2, "unexpected edges: {edges:?}");
+        assert!(!edges.iter().any(|e| e.to_symbol.contains("drop")));
+
+        let resolved_0 = backend
+            .resolve_symbol(&ctx, &edges[0].to_symbol, None)?
+            .ok_or("expected first parse callee to resolve")?;
+        let resolved_1 = backend
+            .resolve_symbol(&ctx, &edges[1].to_symbol, None)?
+            .ok_or("expected second parse callee to resolve")?;
+        let mut paths = [resolved_0.path.as_str(), resolved_1.path.as_str()];
+        paths.sort_unstable();
+        assert_eq!(paths, ["src/alpha.rs", "src/beta.rs"]);
         Ok(())
     }
 }

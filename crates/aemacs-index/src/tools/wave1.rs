@@ -24,7 +24,8 @@ use crate::search::{
     resolve_paths_or_globs, verify_hashes_with_overlay, walker::validate_confined_glob,
 };
 use crate::store::compute_axb_key_with_epoch;
-use crate::syntax::{ParseOptions, parse_ast, project_skeleton};
+use crate::syntax::{AstSymbolNode, ParseOptions, parse_ast, project_skeleton};
+use crate::token::estimate_tokens;
 use crate::tools::contracts::{
     AstRefactorInput, AstRefactorOutput, FileSkeletonRecord, GrepSearchInput, GrepSearchOutput,
     InjectSectionInput, InjectSectionOutput, InspectDocInput, InspectDocOutput, ListFilesInput,
@@ -34,7 +35,7 @@ use crate::tools::contracts::{
     VerifyHashesInput, VerifyHashesOutput, WriteFileInput, WriteFileOutput, WriteMode,
 };
 use crate::tools::registry::AxTool;
-use crate::types::{DeliveryWave, LanguageId, LineRange, RelPath};
+use crate::types::{DeliveryWave, LanguageId, LineRange, RelPath, SymbolKind};
 
 const DEFERRED_FILE_SYMBOL: &str = "<file>";
 
@@ -91,6 +92,7 @@ struct SkeletonCandidate {
     rel_path: RelPath,
     line_count: u32,
     record: FileSkeletonRecord,
+    symbols: Vec<AstSymbolNode>,
 }
 
 pub(crate) fn execute_repo_skeleton(
@@ -114,6 +116,12 @@ pub(crate) fn execute_repo_skeleton(
             Some((rel_path, lang))
         })
         .collect();
+
+    let is_explicit_single_file = targets.len() == 1
+        && input.paths.len() == 1
+        && !is_glob_pattern(&input.paths[0])
+        && RelPath::parse(input.paths[0].strip_prefix("./").unwrap_or(&input.paths[0]))
+            .is_ok_and(|req_rel| req_rel == targets[0].0);
 
     let candidates = if overlay.is_none() && targets.len() > 1 {
         let pool = ctx.rayon_pool()?;
@@ -141,6 +149,15 @@ pub(crate) fn execute_repo_skeleton(
             {
                 used_tokens = next_total;
                 files.push(candidate.record);
+            } else if is_explicit_single_file
+                && budget > 0
+                && used_tokens == 0
+                && let Some((partial_record, partial_recipes)) =
+                    pack_single_file_skeleton_within_budget(&candidate, budget)?
+            {
+                used_tokens = used_tokens.saturating_add(partial_record.skeleton_tokens);
+                files.push(partial_record);
+                deferred_recipes.extend(partial_recipes);
             } else {
                 let end_line = candidate.line_count.max(1);
                 let recipe = ReadRecipe::new(
@@ -160,6 +177,139 @@ pub(crate) fn execute_repo_skeleton(
         files,
         deferred_recipes,
     })
+}
+
+fn is_inline_test_symbol(sym: &AstSymbolNode) -> bool {
+    (sym.kind == SymbolKind::Module && sym.name.eq_ignore_ascii_case("tests"))
+        || sym.attributes.iter().any(|attr| attr.contains("cfg(test)"))
+}
+
+const fn line_comment_prefix(lang: LanguageId) -> &'static str {
+    match lang {
+        LanguageId::Python => "#",
+        LanguageId::Haskell => "--",
+        LanguageId::Clojure => ";;",
+        LanguageId::Rust
+        | LanguageId::Go
+        | LanguageId::TypeScript
+        | LanguageId::Tsx
+        | LanguageId::JavaScript
+        | LanguageId::C
+        | LanguageId::Cpp => "//",
+    }
+}
+
+fn format_symbol_stub_line(
+    indent: &str,
+    signature: &str,
+    start_line: u32,
+    end_line: u32,
+    lang: LanguageId,
+) -> String {
+    let comment = line_comment_prefix(lang);
+    let compact_sig = signature.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("{indent}{compact_sig} {comment} L{start_line}-L{end_line}\n")
+}
+
+fn render_top_level_production_item(sym: &AstSymbolNode, lang: LanguageId) -> String {
+    let mut block = format_symbol_stub_line("", &sym.signature, sym.start_line, sym.end_line, lang);
+    for child in &sym.children {
+        if !is_inline_test_symbol(child) {
+            block.push_str(&format_symbol_stub_line(
+                "  ",
+                &child.signature,
+                child.start_line,
+                child.end_line,
+                lang,
+            ));
+        }
+    }
+    block
+}
+
+fn pack_single_file_skeleton_within_budget(
+    candidate: &SkeletonCandidate,
+    budget: u32,
+) -> Result<Option<(FileSkeletonRecord, Vec<String>)>, AxError> {
+    if candidate.symbols.is_empty() || budget == 0 {
+        return Ok(None);
+    }
+
+    let lang = candidate.record.language;
+    let mut prod_items = Vec::new();
+    let mut test_items = Vec::new();
+    for sym in &candidate.symbols {
+        if is_inline_test_symbol(sym) {
+            test_items.push(sym);
+        } else {
+            prod_items.push(sym);
+        }
+    }
+
+    let mut partial_text = String::new();
+    let mut deferred_syms: Vec<&AstSymbolNode> = Vec::new();
+    let mut exhausted = false;
+
+    for sym in prod_items {
+        if exhausted {
+            deferred_syms.push(sym);
+            continue;
+        }
+        let item_block = render_top_level_production_item(sym, lang);
+        let mut next = partial_text.clone();
+        next.push_str(&item_block);
+        if estimate_tokens(&next) <= budget {
+            partial_text = next;
+        } else {
+            if !sym.children.is_empty() {
+                let header_only =
+                    format_symbol_stub_line("", &sym.signature, sym.start_line, sym.end_line, lang);
+                let mut try_hdr = partial_text.clone();
+                try_hdr.push_str(&header_only);
+                if estimate_tokens(&try_hdr) <= budget {
+                    partial_text = try_hdr;
+                }
+            }
+            exhausted = true;
+            deferred_syms.push(sym);
+        }
+    }
+
+    deferred_syms.extend(test_items);
+
+    if partial_text.is_empty() {
+        return Ok(None);
+    }
+
+    let partial_tokens = estimate_tokens(&partial_text);
+    let raw_tokens = candidate.record.raw_tokens;
+    let savings_ratio = if raw_tokens == 0 {
+        0.0
+    } else {
+        (f64::from(raw_tokens.saturating_sub(partial_tokens)) / f64::from(raw_tokens))
+            .clamp(0.0, 1.0)
+    };
+
+    let mut recipes = Vec::with_capacity(deferred_syms.len());
+    for sym in deferred_syms {
+        let recipe = ReadRecipe::new(
+            candidate.rel_path.clone(),
+            sym.line_range(),
+            candidate.record.blake3_8.clone(),
+            sym.qualified_name.clone(),
+        )?;
+        recipes.push(recipe.format_line());
+    }
+
+    Ok(Some((
+        FileSkeletonRecord {
+            skeleton_tokens: partial_tokens,
+            savings_ratio,
+            skeleton_text: partial_text,
+            ..candidate.record.clone()
+        },
+        recipes,
+    )))
 }
 
 fn project_one_skeleton(
@@ -186,6 +336,7 @@ fn project_one_skeleton(
             rel_path: rel_path.clone(),
             line_count,
             record,
+            symbols: payload.symbols,
         }));
     }
 
@@ -195,6 +346,7 @@ fn project_one_skeleton(
         rel_path: rel_path.clone(),
         line_count,
         record,
+        symbols: projected.symbols,
     }))
 }
 
@@ -1213,4 +1365,73 @@ fn read_confined_bounded(
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::fmt::Write as _;
+
+    use super::{AxTool as _, RepoSkeletonInput, RepoSkeletonTool};
+    use crate::context::WorkspaceContext;
+
+    #[test]
+    fn single_file_repo_skeleton_emits_top_level_production_signatures_up_to_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        std::fs::create_dir_all(tmp.path().join("src"))?;
+        let mut src = String::new();
+        for idx in 0..16_u32 {
+            let _ = write!(
+                src,
+                "pub fn prod_fn_{idx:02}(alpha: u64, beta: u64) -> u64 {{\n    alpha.saturating_add(beta).saturating_add({idx})\n}}\n\n"
+            );
+        }
+        src.push_str(
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn hidden_inline_test() {\n        assert_eq!(super::prod_fn_00(1, 2), 3);\n    }\n}\n",
+        );
+        std::fs::write(tmp.path().join("src/large_single.rs"), &src)?;
+
+        let ctx = WorkspaceContext::open(tmp.path())?;
+        let full = RepoSkeletonTool::execute(
+            &ctx,
+            RepoSkeletonInput {
+                paths: vec!["src/large_single.rs".to_owned()],
+                languages: None,
+                token_budget: None,
+                respect_gitignore: Some(true),
+            },
+        )?;
+        assert_eq!(full.files.len(), 1);
+        let full_tokens = full.files[0].skeleton_tokens;
+        let partial_budget = (full_tokens / 3).max(40);
+
+        let partial = RepoSkeletonTool::execute(
+            &ctx,
+            RepoSkeletonInput {
+                paths: vec!["src/large_single.rs".to_owned()],
+                languages: None,
+                token_budget: Some(partial_budget),
+                respect_gitignore: Some(true),
+            },
+        )?;
+
+        assert_eq!(
+            partial.files.len(),
+            1,
+            "explicit single file exceeding budget must emit partial production signatures instead of 0 files"
+        );
+        assert!(partial.files[0].skeleton_tokens <= partial_budget);
+        assert!(partial.files[0].skeleton_text.contains("prod_fn_00"));
+        assert!(!partial.files[0].skeleton_text.contains("mod tests"));
+        assert_ne!(partial.deferred_recipes, Vec::<String>::new());
+        assert!(
+            partial
+                .deferred_recipes
+                .iter()
+                .any(|r| r.contains("symbol=\"tests\"")),
+            "expected inline mod tests to be folded into [READ_RECIPE], got: {:?}",
+            partial.deferred_recipes
+        );
+        Ok(())
+    }
 }

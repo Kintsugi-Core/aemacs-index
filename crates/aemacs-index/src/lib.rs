@@ -160,7 +160,10 @@ pub mod types;
 
 pub use context::{OnFileModified, WorkspaceContext, WorkspaceContextBuilder};
 pub use error::{AxError, AxErrorCode};
-pub use semantic::{HeadlessLspBackend, ResolvedSemanticSymbol, ScipBackend, SemanticBackend};
+pub use semantic::{
+    CODE_SLICE_DEFAULT_TOKEN_BUDGET, HeadlessLspBackend, MCP_CODE_SLICE_DEFAULT_TOKEN_BUDGET,
+    ResolvedSemanticSymbol, ScipBackend, SemanticBackend,
+};
 pub use token::{estimate_tokens, smoothed_celf_cost};
 pub use tools::{
     ALL_TOOL_DESCRIPTORS, AxTool, AxToolDescriptor, AxToolRegistry, McpToolAnnotations,

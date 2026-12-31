@@ -11,7 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aemacs_index::{
-    AxError, AxToolRegistry, LspTrustMode, ToolCallResult, WorkspaceContext, engine_version,
+    AxError, AxToolRegistry, LspTrustMode, MCP_CODE_SLICE_DEFAULT_TOKEN_BUDGET, ToolCallResult,
+    WorkspaceContext, engine_version,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -80,6 +81,7 @@ pub(crate) struct WorkspacePool {
     allowed_roots: Vec<PathBuf>,
     lsp_trust: LspTrustMode,
     sandboxed: bool,
+    default_slice_budget: u32,
     capacity: usize,
     entries: Mutex<VecDeque<(PathBuf, Arc<WorkspaceContext>)>>,
 }
@@ -150,6 +152,7 @@ impl WorkspacePool {
             allowed_roots: canonical_allows,
             lsp_trust,
             sandboxed,
+            default_slice_budget: MCP_CODE_SLICE_DEFAULT_TOKEN_BUDGET,
             capacity: bounded_cap,
             entries: Mutex::new(VecDeque::with_capacity(bounded_cap)),
         };
@@ -161,6 +164,21 @@ impl WorkspacePool {
         }
 
         Ok(pool)
+    }
+
+    /// Overrides the server-level default `code_slice` token budget when `Some(budget)` is given.
+    #[must_use]
+    pub(crate) const fn with_default_slice_budget(mut self, budget: Option<u32>) -> Self {
+        if let Some(tokens) = budget {
+            self.default_slice_budget = tokens;
+        }
+        self
+    }
+
+    /// Returns the server-level default `code_slice` token budget applied when omitted per call.
+    #[must_use]
+    pub(crate) const fn default_slice_budget(&self) -> u32 {
+        self.default_slice_budget
     }
 
     /// Returns the canonicalized explicit `--repo` startup default, if one was configured.
@@ -285,6 +303,8 @@ impl WorkspacePool {
     }
 }
 
+const MAX_PROJECTED_SYMLINK_HOPS: usize = 40;
+
 fn project_nonexistent_path(requested: &Path) -> Option<PathBuf> {
     let abs = if requested.is_absolute() {
         requested.to_path_buf()
@@ -292,32 +312,91 @@ fn project_nonexistent_path(requested: &Path) -> Option<PathBuf> {
         std::env::current_dir().ok()?.join(requested)
     };
 
-    let mut normalized = PathBuf::new();
-    for comp in abs.components() {
+    let mut projected = PathBuf::new();
+    let mut missing_depth = 0_usize;
+    let mut symlink_hops = 0_usize;
+    apply_projected_components(&abs, &mut projected, &mut missing_depth, &mut symlink_hops);
+    if projected.as_os_str().is_empty() {
+        None
+    } else {
+        Some(projected)
+    }
+}
+
+fn apply_projected_components(
+    path: &Path,
+    projected: &mut PathBuf,
+    missing_depth: &mut usize,
+    symlink_hops: &mut usize,
+) {
+    for comp in path.components() {
         match comp {
-            Component::Prefix(p) => normalized.push(p.as_os_str()),
-            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::Prefix(p) => {
+                projected.clear();
+                projected.push(p.as_os_str());
+                *missing_depth = 0;
+            }
+            Component::RootDir => {
+                if !projected
+                    .components()
+                    .all(|c| matches!(c, Component::Prefix(_)))
+                {
+                    projected.clear();
+                }
+                projected.push(comp.as_os_str());
+                *missing_depth = 0;
+                if let Ok(canon) = std::fs::canonicalize(&*projected) {
+                    *projected = canon;
+                }
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                let _ = normalized.pop();
+                if *missing_depth > 0 {
+                    let _ = projected.pop();
+                    *missing_depth = missing_depth.saturating_sub(1);
+                    if *missing_depth == 0
+                        && let Ok(canon) = std::fs::canonicalize(&*projected)
+                    {
+                        *projected = canon;
+                    }
+                } else {
+                    let parent_candidate = projected.join(Component::ParentDir.as_os_str());
+                    if let Ok(canon) = std::fs::canonicalize(&parent_candidate) {
+                        *projected = canon;
+                    } else {
+                        let _ = projected.pop();
+                        if let Ok(canon) = std::fs::canonicalize(&*projected) {
+                            *projected = canon;
+                        }
+                    }
+                }
             }
-            Component::Normal(part) => normalized.push(part),
-        }
-    }
+            Component::Normal(part) => {
+                if *missing_depth > 0 {
+                    projected.push(part);
+                    *missing_depth = missing_depth.saturating_add(1);
+                    continue;
+                }
 
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor: &Path = normalized.as_path();
-    loop {
-        if let Ok(canon_ancestor) = std::fs::canonicalize(cursor) {
-            let mut rebuilt = canon_ancestor;
-            for part in tail.into_iter().rev() {
-                rebuilt.push(part);
+                let candidate = projected.join(part);
+                if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                    *projected = canon;
+                } else if *symlink_hops < MAX_PROJECTED_SYMLINK_HOPS
+                    && let Ok(link_target) = std::fs::read_link(&candidate)
+                {
+                    *symlink_hops = symlink_hops.saturating_add(1);
+                    apply_projected_components(
+                        &link_target,
+                        projected,
+                        missing_depth,
+                        symlink_hops,
+                    );
+                } else {
+                    *projected = candidate;
+                    *missing_depth = 1;
+                }
             }
-            return Some(rebuilt);
         }
-        let file_name = cursor.file_name()?.to_os_string();
-        tail.push(file_name);
-        cursor = cursor.parent()?;
     }
 }
 
@@ -328,6 +407,41 @@ enum WorkspaceResolver<'a> {
         fallback_pool: WorkspacePool,
     },
     Pool(&'a WorkspacePool),
+}
+
+impl WorkspaceResolver<'_> {
+    const fn default_slice_budget(&self) -> u32 {
+        match self {
+            #[cfg(test)]
+            Self::Prebuilt { fallback_pool, .. } => fallback_pool.default_slice_budget(),
+            Self::Pool(pool) => pool.default_slice_budget(),
+        }
+    }
+}
+
+fn apply_mcp_default_slice_budget(tool_name: &str, arguments: &mut Value, default_budget: u32) {
+    if tool_name == "code_slice" {
+        if let Some(map) = arguments.as_object_mut()
+            && map.get("token_budget").is_none_or(Value::is_null)
+        {
+            map.insert("token_budget".to_owned(), Value::from(default_budget));
+        }
+    } else if tool_name == "batch_tools"
+        && let Some(steps) = arguments.get_mut("steps").and_then(Value::as_array_mut)
+    {
+        for step in steps {
+            let is_slice = step
+                .get("tool")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "code_slice");
+            if is_slice
+                && let Some(step_args) = step.get_mut("arguments").and_then(Value::as_object_mut)
+                && step_args.get("token_budget").is_none_or(Value::is_null)
+            {
+                step_args.insert("token_budget".to_owned(), Value::from(default_budget));
+            }
+        }
+    }
 }
 
 /// Structured wire-serializable error payload for domain [`AxError`] values.
@@ -830,7 +944,7 @@ fn handle_tools_call(
         }
     };
 
-    let cleaned_arguments = Value::Object(args_map);
+    let mut cleaned_arguments = Value::Object(args_map);
 
     // Validate tool existence and strict `#[serde(deny_unknown_fields)]` schema prior to
     // opening or touching any workspace directory on disk.
@@ -839,6 +953,12 @@ fn handle_tools_call(
     {
         return jsonrpc_error(req_id, JSONRPC_INVALID_PARAMS, &message);
     }
+
+    apply_mcp_default_slice_budget(
+        tool_name,
+        &mut cleaned_arguments,
+        resolver.default_slice_budget(),
+    );
 
     let target_ctx =
         match resolve_target_workspace(req_id, resolver, state, explicit_repo.as_deref()) {
@@ -1876,5 +1996,80 @@ mod tests {
             .map(serde_json::from_str)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(frames)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_dir_traversal_does_not_leak_outside_existence_oracle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::symlink;
+
+        let sandbox = tempfile::tempdir()?;
+        let allowed = sandbox.path().join("allowed");
+        let outside = sandbox.path().join("outside");
+        let outside_sub = outside.join("sub");
+        let outside_existing = outside.join("existing_repo");
+        std::fs::create_dir_all(&allowed)?;
+        std::fs::create_dir_all(&outside_sub)?;
+        std::fs::create_dir_all(&outside_existing)?;
+
+        // Symlink inside `allowed` pointing outside `--allow-root`.
+        let escape_link = allowed.join("escape_link");
+        symlink(&outside_sub, &escape_link)?;
+
+        // Dangling symlink inside `allowed` also pointing outside `--allow-root`.
+        let dangling_link = allowed.join("dangling_link");
+        symlink(outside.join("missing_sub"), &dangling_link)?;
+
+        let pool = WorkspacePool::new(
+            None,
+            std::slice::from_ref(&allowed),
+            LspTrustMode::Untrusted,
+            false,
+        )?;
+
+        // Both existing and non-existent probes outside `--allow-root` traversed via
+        // `symlink/..` MUST fail identically with `AX_ERR_CONFINEMENT` (exit 3), never
+        // `AX_ERR_TARGET_NOT_FOUND` (exit 6).
+        let probe_existing = escape_link.join("..").join("existing_repo");
+        let probe_missing = escape_link.join("..").join("nonexistent_secret_probe");
+        let probe_dangling = dangling_link.join("..").join("nonexistent_secret_probe");
+        let probe_climb_out = allowed
+            .join("missing_inner")
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("nonexistent_secret_probe");
+
+        for probe in [
+            &probe_existing,
+            &probe_missing,
+            &probe_dangling,
+            &probe_climb_out,
+        ] {
+            let Err(err) = pool.get_or_open(probe) else {
+                return Err(format!("expected confinement error for {}", probe.display()).into());
+            };
+            assert_eq!(
+                err.code(),
+                aemacs_index::error::AxErrorCode::AxErrConfinement,
+                "expected AX_ERR_CONFINEMENT for {}, got {err:?}",
+                probe.display()
+            );
+            assert_eq!(err.exit_code(), 3);
+        }
+
+        // Genuine missing directory strictly inside `--allow-root` still returns TargetNotFound (exit 6).
+        let inside_missing = allowed.join("missing_inner_repo");
+        let Err(inside_err) = pool.get_or_open(&inside_missing) else {
+            return Err("expected TargetNotFound for missing repo inside allowed root".into());
+        };
+        assert_eq!(
+            inside_err.code(),
+            aemacs_index::error::AxErrorCode::AxErrNotFound
+        );
+        assert_eq!(inside_err.exit_code(), 6);
+
+        Ok(())
     }
 }

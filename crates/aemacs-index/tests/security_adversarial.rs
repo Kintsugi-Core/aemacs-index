@@ -885,6 +885,43 @@ fn adversarial_vcs_and_index_metadata_rce_blocked_exit_3_across_all_5_mutating_t
     Ok(())
 }
 
+#[test]
+fn adversarial_nested_submodule_and_ntfs_dotgit_shortnames_blocked_exit_3() -> TestResult {
+    let repo = tempfile::tempdir()?;
+    write_rel(repo.path(), "src/lib.rs", b"pub fn safe() {}\n")?;
+    let ctx = WorkspaceContext::open(repo.path())?;
+
+    let bypass_targets = [
+        "subcrate/.git/hooks/post-checkout",
+        ".git./hooks/post-checkout",
+        ".git::$INDEX_ALLOCATION/hooks/post-checkout",
+        "GIT~1/hooks/post-checkout",
+        "GI7E29~1/hooks/post-checkout",
+        "AEMACS~1/tx/test",
+        "AE1A2B~1/tx/test",
+    ];
+
+    for target in bypass_targets {
+        for dry_run in [false, true] {
+            let res = WriteFileTool::execute(
+                &ctx,
+                WriteFileInput {
+                    path: target.to_owned(),
+                    content: "#!/bin/sh\nid > /tmp/pwn\n".to_owned(),
+                    mode: WriteMode::Overwrite,
+                    expected_blake3_8: None,
+                    max_lines_guard: None,
+                    dry_run: Some(dry_run),
+                },
+            );
+            assert_protected_exit_3(&res, &format!("write_file({target}, dry_run={dry_run})"))?;
+        }
+        assert_protected_target_blocked_by_all_5_mutating_tools(&ctx, target)?;
+    }
+
+    Ok(())
+}
+
 // ============================================================================
 // 3. Parser Bombs (exit 8) & Linear-Time ReDoS Guarantees
 // ============================================================================

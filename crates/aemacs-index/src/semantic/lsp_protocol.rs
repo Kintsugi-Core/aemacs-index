@@ -3,12 +3,13 @@
 //! lifecycle management for headless `LSP` servers.
 
 use core::fmt::{self, Write as _};
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -431,6 +432,38 @@ impl Drop for ReaderFinishGuard {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ServerStatusPhase {
+    #[default]
+    Unobserved,
+    Busy,
+    Quiescent,
+}
+
+#[derive(Debug, Default)]
+struct LspQuiescenceState {
+    expects_quiescence_signals: bool,
+    status_phase: ServerStatusPhase,
+    saw_progress_cycle: bool,
+    active_progress_tokens: BTreeSet<String>,
+}
+
+impl LspQuiescenceState {
+    const fn is_quiescent(&self) -> bool {
+        match self.status_phase {
+            ServerStatusPhase::Quiescent => self.active_progress_tokens.is_empty(),
+            ServerStatusPhase::Busy => false,
+            ServerStatusPhase::Unobserved => {
+                if self.saw_progress_cycle {
+                    self.active_progress_tokens.is_empty()
+                } else {
+                    !self.expects_quiescence_signals
+                }
+            }
+        }
+    }
+}
+
 /// Deadline-enforced JSON-RPC 2.0 client driving a [`ScopedChildProcess`] via
 /// a bounded reader worker thread and [`mpsc::Receiver::recv_timeout`].
 pub struct LspJsonRpcClient {
@@ -441,6 +474,7 @@ pub struct LspJsonRpcClient {
     next_id: u64,
     init_timeout: Duration,
     request_timeout: Duration,
+    quiescence: LspQuiescenceState,
 }
 
 impl fmt::Debug for LspJsonRpcClient {
@@ -509,6 +543,7 @@ impl LspJsonRpcClient {
             next_id: 1,
             init_timeout,
             request_timeout,
+            quiescence: LspQuiescenceState::default(),
         })
     }
 
@@ -588,30 +623,10 @@ impl LspJsonRpcClient {
 
             match self.rx.recv_timeout(remaining) {
                 Ok(Ok(msg)) => {
-                    // Server-to-client request: reply with empty/null result so the server proceeds.
-                    if let (Some(req_id), Some(req_method)) =
-                        (msg.get("id"), msg.get("method").and_then(Value::as_str))
-                    {
-                        let reply_result = if req_method == "workspace/configuration" {
-                            let count = msg
-                                .get("params")
-                                .and_then(|p| p.get("items"))
-                                .and_then(Value::as_array)
-                                .map_or(0, Vec::len);
-                            Value::Array(vec![Value::Null; count])
-                        } else {
-                            Value::Null
-                        };
-                        let reply = json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": reply_result
-                        });
-                        let _ = self.process.write_message(&reply);
+                    if self.handle_non_response_message(&msg) {
                         continue;
                     }
 
-                    // Skip server notifications (no `id`).
                     let Some(resp_id) = msg.get("id").and_then(Value::as_u64) else {
                         continue;
                     };
@@ -627,7 +642,17 @@ impl LspJsonRpcClient {
                         });
                     }
 
-                    return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+                    let result = msg.get("result").cloned().unwrap_or(Value::Null);
+                    if method == "initialize"
+                        && result
+                            .get("serverInfo")
+                            .and_then(|info| info.get("name"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|name| name.eq_ignore_ascii_case("rust-analyzer"))
+                    {
+                        self.quiescence.expects_quiescence_signals = true;
+                    }
+                    return Ok(result);
                 }
                 Ok(Err(err)) => return Err(err),
                 Err(RecvTimeoutError::Timeout) => {
@@ -647,6 +672,219 @@ impl LspJsonRpcClient {
         }
     }
 
+    /// Returns `true` when the connected language server has reported quiescence (or has
+    /// never advertised asynchronous indexing/progress notifications).
+    #[must_use]
+    pub const fn is_quiescent(&self) -> bool {
+        self.quiescence.is_quiescent()
+    }
+
+    /// Returns `true` if the server identified itself as `rust-analyzer` or emitted
+    /// asynchronous progress / `experimental/serverStatus` notifications.
+    #[must_use]
+    pub const fn expects_quiescence_signals(&self) -> bool {
+        self.quiescence.expects_quiescence_signals
+    }
+
+    /// Waits boundedly (up to `max_wait`) for the server to become quiescent, replying to
+    /// server-to-client requests (`window/workDoneProgress/create`, `workspace/configuration`)
+    /// and tracking `experimental/serverStatus` and `$/progress` frames.
+    ///
+    /// Returns `Ok(true)` once quiescent, or `Ok(false)` if `max_wait` expires before
+    /// quiescence so callers can still attempt bounded RPCs without hard-failing prematurely.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`AxError::ResourceLimitOrMaliciousArchive`] (`exit 8`) or pipe EOF (`exit 1`).
+    pub fn wait_for_quiescence(&mut self, max_wait: Duration) -> Result<bool, AxError> {
+        self.drain_queued_non_responses()?;
+        if !self.quiescence.expects_quiescence_signals {
+            // Brief peek in case a server without `serverInfo` emits initial status/progress
+            // notifications immediately after `initialized` / `didOpen`.
+            let peek = max_wait.min(Duration::from_millis(12));
+            if !peek.is_zero() {
+                match self.rx.recv_timeout(peek) {
+                    Ok(Ok(msg)) => {
+                        let _ = self.handle_non_response_message(&msg);
+                        self.drain_queued_non_responses()?;
+                    }
+                    Ok(Err(err)) => return Err(err),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(AxError::InternalIoOrIndexError {
+                            message: "LSP server closed stdout pipe while awaiting quiescence"
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if self.quiescence.is_quiescent() {
+            return Ok(true);
+        }
+
+        let deadline = Instant::now()
+            .checked_add(max_wait)
+            .unwrap_or_else(Instant::now);
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(self.quiescence.is_quiescent());
+            }
+
+            match self.rx.recv_timeout(remaining) {
+                Ok(Ok(msg)) => {
+                    let _ = self.handle_non_response_message(&msg);
+                    self.drain_queued_non_responses()?;
+                    if self.quiescence.is_quiescent() {
+                        return Ok(true);
+                    }
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(RecvTimeoutError::Timeout) => return Ok(self.quiescence.is_quiescent()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(AxError::InternalIoOrIndexError {
+                        message: "LSP server closed stdout pipe while awaiting quiescence"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Pumps incoming server requests and notifications for up to `delay` during a bounded
+    /// retry backoff, waking early once an observed non-quiescent state settles to quiescent.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`AxError::ResourceLimitOrMaliciousArchive`] (`exit 8`) or pipe EOF (`exit 1`).
+    pub fn pump_events_for(&mut self, delay: Duration) -> Result<(), AxError> {
+        let start = Instant::now();
+        let deadline = start.checked_add(delay).unwrap_or(start);
+        let min_dwell = delay.min(Duration::from_millis(20));
+        let mut saw_busy = !self.quiescence.is_quiescent();
+
+        loop {
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            if saw_busy
+                && self.quiescence.is_quiescent()
+                && now.saturating_duration_since(start) >= min_dwell
+            {
+                return Ok(());
+            }
+
+            match self.rx.recv_timeout(remaining) {
+                Ok(Ok(msg)) => {
+                    let _ = self.handle_non_response_message(&msg);
+                    self.drain_queued_non_responses()?;
+                    if !self.quiescence.is_quiescent() {
+                        saw_busy = true;
+                    }
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(RecvTimeoutError::Timeout) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(AxError::InternalIoOrIndexError {
+                        message: "LSP server closed stdout pipe during retry backoff".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn drain_queued_non_responses(&mut self) -> Result<(), AxError> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    let _ = self.handle_non_response_message(&msg);
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => {
+                    return Err(AxError::InternalIoOrIndexError {
+                        message: "LSP server closed stdout pipe".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn handle_non_response_message(&mut self, msg: &Value) -> bool {
+        // Server-to-client request: reply cleanly so strict language servers never deadlock.
+        if let (Some(req_id), Some(req_method)) =
+            (msg.get("id"), msg.get("method").and_then(Value::as_str))
+        {
+            if req_method == "window/workDoneProgress/create" {
+                self.quiescence.expects_quiescence_signals = true;
+                self.quiescence.saw_progress_cycle = true;
+            }
+            let reply_result = if req_method == "workspace/configuration" {
+                let count = msg
+                    .get("params")
+                    .and_then(|p| p.get("items"))
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                Value::Array(vec![Value::Null; count])
+            } else {
+                Value::Null
+            };
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": reply_result
+            });
+            let _ = self.process.write_message(&reply);
+            return true;
+        }
+
+        // Server-to-client notification (no `id`).
+        let Some(notif_method) = msg.get("method").and_then(Value::as_str) else {
+            return false;
+        };
+
+        if notif_method == "experimental/serverStatus" {
+            self.quiescence.expects_quiescence_signals = true;
+            if let Some(quiescent) = msg
+                .get("params")
+                .and_then(|p| p.get("quiescent"))
+                .and_then(Value::as_bool)
+            {
+                self.quiescence.status_phase = if quiescent {
+                    ServerStatusPhase::Quiescent
+                } else {
+                    ServerStatusPhase::Busy
+                };
+            }
+        } else if notif_method == "$/progress" {
+            self.quiescence.expects_quiescence_signals = true;
+            self.quiescence.saw_progress_cycle = true;
+            if let Some(params) = msg.get("params")
+                && let Some(token_key) = extract_progress_token_key(params.get("token"))
+                && let Some(kind) = params
+                    .get("value")
+                    .and_then(|v| v.get("kind"))
+                    .and_then(Value::as_str)
+            {
+                match kind {
+                    "begin" => {
+                        self.quiescence.active_progress_tokens.insert(token_key);
+                    }
+                    "end" => {
+                        self.quiescence.active_progress_tokens.remove(&token_key);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
     fn prefer_queued_security_cap_error(&self, fallback_write_err: AxError) -> AxError {
         while let Ok(queued) = self.rx.recv_timeout(Duration::from_millis(50)) {
             if let Err(err @ AxError::ResourceLimitOrMaliciousArchive { .. }) = queued {
@@ -654,6 +892,14 @@ impl LspJsonRpcClient {
             }
         }
         fallback_write_err
+    }
+}
+
+fn extract_progress_token_key(token: Option<&Value>) -> Option<String> {
+    match token? {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
     }
 }
 

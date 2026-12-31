@@ -289,10 +289,23 @@ fn deterministic_activation_and_pruning_matrix() -> Result<(), Box<dyn std::erro
         IncludePrefixPruner::from_globs(&["*.toml".to_owned()]),
         None
     );
-    assert_eq!(
-        IncludePrefixPruner::from_globs(&["Cargo.toml".to_owned()]),
-        None
-    );
+    let Some(root_only) = IncludePrefixPruner::from_globs(&["Cargo.toml".to_owned()]) else {
+        return Err("expected root-only IncludePrefixPruner for Cargo.toml".into());
+    };
+    assert!(root_only.allows_dir(""));
+    assert!(!root_only.allows_dir("crates"));
+    assert!(!root_only.allows_dir("docs"));
+
+    let Some(root_plus_docs) =
+        IncludePrefixPruner::from_globs(&["Cargo.toml".to_owned(), "docs/**".to_owned()])
+    else {
+        return Err("expected IncludePrefixPruner for Cargo.toml + docs/**".into());
+    };
+    assert!(root_plus_docs.allows_dir(""));
+    assert!(root_plus_docs.allows_dir("docs"));
+    assert!(root_plus_docs.allows_dir("docs/arch"));
+    assert!(!root_plus_docs.allows_dir("crates"));
+
     assert_eq!(IncludePrefixPruner::from_globs(&["docs/".to_owned()]), None);
 
     // Mid-path brace/double-star wildcards keep the concrete leading prefix active.
@@ -308,5 +321,144 @@ fn deterministic_activation_and_pruning_matrix() -> Result<(), Box<dyn std::erro
     assert!(mid_wildcard.allows_dir("docs/deep/nested"));
     assert!(!mid_wildcard.allows_dir("vendor"));
 
+    Ok(())
+}
+
+#[cfg(unix)]
+fn assert_explicit_unreadable_targets_fail_closed(ctx: &aemacs_index::context::WorkspaceContext) {
+    use aemacs_index::tools::contracts::{GrepSearchInput, ListFilesInput};
+    use aemacs_index::tools::{AxTool as _, GrepSearchTool, ListFilesTool};
+
+    let explicit_subdir_res = ListFilesTool::execute(
+        ctx,
+        ListFilesInput {
+            root_subdir: Some("sealed_mount".to_owned()),
+            include_globs: None,
+            exclude_globs: None,
+            max_depth: None,
+            max_entries: None,
+            respect_gitignore: Some(true),
+        },
+    );
+    assert!(
+        explicit_subdir_res.is_err(),
+        "explicitly requested unreadable root_subdir must fail closed"
+    );
+
+    let explicit_file_res = GrepSearchTool::execute(
+        ctx,
+        GrepSearchInput {
+            pattern: "search_needle_alpha".to_owned(),
+            is_regex: Some(false),
+            case_mode: None,
+            include_globs: Some(vec!["sealed_mount/hidden.rs".to_owned()]),
+            exclude_globs: None,
+            context_lines: None,
+            max_matches: None,
+            respect_gitignore: Some(true),
+        },
+    );
+    assert!(
+        explicit_file_res.is_err(),
+        "explicitly requested unreadable file path must fail closed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_permission_denied_subdir_skipped_during_walk_and_grep_while_explicit_target_fails_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use aemacs_index::context::WorkspaceContext;
+    use aemacs_index::tools::contracts::{GrepSearchInput, ListFilesInput};
+    use aemacs_index::tools::{AxTool as _, GrepSearchTool, ListFilesTool};
+
+    struct RestorePermissionsGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl Drop for RestorePermissionsGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    if rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src"))?;
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n")?;
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "pub fn search_needle_alpha() -> u32 {\n    42\n}\n",
+    )?;
+
+    let sealed_dir = root.join("sealed_mount");
+    std::fs::create_dir_all(&sealed_dir)?;
+    std::fs::write(
+        sealed_dir.join("hidden.rs"),
+        "pub fn search_needle_alpha() -> u32 {\n    99\n}\n",
+    )?;
+    std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o000))?;
+    let _restore_guard = RestorePermissionsGuard { path: sealed_dir };
+
+    let ctx = WorkspaceContext::open(root)?;
+
+    // 1. Workspace-wide `list_files` skips the `0o000` subdirectory cleanly.
+    let listed = ListFilesTool::execute(
+        &ctx,
+        ListFilesInput {
+            root_subdir: None,
+            include_globs: None,
+            exclude_globs: None,
+            max_depth: None,
+            max_entries: None,
+            respect_gitignore: Some(true),
+        },
+    )?;
+    let paths: Vec<&str> = listed.entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(paths.contains(&"Cargo.toml"));
+    assert!(paths.contains(&"src/lib.rs"));
+    assert!(!paths.iter().any(|p| p.starts_with("sealed_mount")));
+
+    // 2. Workspace-wide `grep_search` AND root-literal `include_globs` succeed cleanly.
+    let grepped = GrepSearchTool::execute(
+        &ctx,
+        GrepSearchInput {
+            pattern: "search_needle_alpha".to_owned(),
+            is_regex: Some(false),
+            case_mode: None,
+            include_globs: None,
+            exclude_globs: None,
+            context_lines: None,
+            max_matches: None,
+            respect_gitignore: Some(true),
+        },
+    )?;
+    assert_eq!(grepped.matches.len(), 1);
+    assert_eq!(grepped.matches[0].path, "src/lib.rs");
+
+    let root_literal_grep = GrepSearchTool::execute(
+        &ctx,
+        GrepSearchInput {
+            pattern: "demo".to_owned(),
+            is_regex: Some(false),
+            case_mode: None,
+            include_globs: Some(vec!["Cargo.toml".to_owned()]),
+            exclude_globs: None,
+            context_lines: None,
+            max_matches: None,
+            respect_gitignore: Some(true),
+        },
+    )?;
+    assert_eq!(root_literal_grep.matches.len(), 1);
+    assert_eq!(root_literal_grep.matches[0].path, "Cargo.toml");
+
+    // 3. Explicitly requesting the unreadable subdirectory or a file inside it MUST fail closed.
+    assert_explicit_unreadable_targets_fail_closed(&ctx);
     Ok(())
 }
