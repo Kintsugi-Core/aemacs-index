@@ -14,7 +14,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/Kintsugi-Core/aemacs-index"
 homepage = "https://github.com/Kintsugi-Core/aemacs-index"
 documentation = "https://docs.rs/aemacs-index"
-description = "Deterministic 4-layer code-intelligence, graph-ranking (PPR/Leiden), SCIP/LSP causal slicing, and structural AST refactoring engine."
+description = "Deterministic code intelligence, graph ranking, causal slicing, and atomic AST refactoring for humans and AI coding agents — in pure safe Rust."
 
 [workspace.dependencies]
 # --- Syntax & Tree-Sitter Grammars ---
