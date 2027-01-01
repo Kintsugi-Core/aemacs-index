@@ -174,6 +174,50 @@ To restrict dynamic MCP workspace resolution strictly beneath one or more approv
 
 *(Note: Replace `"ax"` with the full path to `target/release/ax` if you did not run `cargo install`. `ax serve --mcp` defaults `code_slice` to a transport-aware `2,300`-token budget so rendered slices stay `< 10 KiB` inline across MCP hosts; pass `--default-slice-budget <TOKENS>`—e.g. `--default-slice-budget 3500`—to override the server default. Passing `--repo /path/to/your/repository` also remains supported when pinning a server instance to a single workspace, and `--no-ignore` includes `.gitignore`d scratchpad directories during traversal and search.)*
 
+### Agent System-Prompt Setup (`ax instructions`)
+
+Registering `ax serve --mcp` gives an AI coding agent *access* to all 16 tools, but pretraining habits still bias LLMs toward spawning shell `grep`/`cat`/`sed` loops unless their system prompt defines a **Zero-Overlap Partition** between `ax` MCP tools and shell execution.
+
+`ax instructions` (alias `ax prompt`) emits a ready-to-pipe Markdown rule block directly on `FD 1` (`stdout`) with zero workspace prerequisite, so you can append it to **any** agent ecosystem configuration file:
+
+```bash
+# Universal / OpenAI Codex / Cursor / Zed / Aider / Amp / Mistral Vibe:
+ax instructions >> AGENTS.md
+
+# Gemini CLI & Antigravity / Claude Code / GitHub Copilot:
+ax instructions >> ~/.gemini/GEMINI.md
+ax instructions >> ~/.claude/CLAUDE.md
+ax instructions >> .github/copilot-instructions.md
+```
+
+Tailor the generated rule block to your workstation environment with three optional flags:
+
+- `--server-name <NAME>` *(default: `aemacs-index`)* — matches the key you chose under `"mcpServers"` in your client config.
+- `--shell-tools <standard|modern-rust>` *(default: `standard`)* — `standard` works out-of-the-box on any corporate or developer machine while recommending modern CLI tools when present; `modern-rust` strictly mandates all six modern Rust CLI companions (`fd`, `rg`, `bat`, `sd`, `ast-grep`, `srgn`) over legacy POSIX text utilities (`ls`, `grep`, `find`, `cat`, `head`, `tail`, `sed -i`, `awk`) for any remaining shell commands outside `ax`'s `--allow-root` boundaries.
+- `--lsp-policy <fail-closed|allow-ast-fallback>` *(default: `fail-closed`)* — `fail-closed` prohibits silent syntactic degradation on LSP-supported languages; pass `allow-ast-fallback` on machines where headless language servers are not yet installed.
+
+#### Recommended Companion Shell Tools
+
+For paths strictly outside `ax`'s `--allow-root` confinement (such as `/tmp` runtime logs or build-pipeline pipes), pairing `ax instructions --shell-tools modern-rust` with these six modern Rust CLI tools provides fast, predictable, non-destructive shell behavior:
+
+| Binary | Crate / Package | Role Outside `ax` `--allow-root` Confinement |
+| :--- | :--- | :--- |
+| `fd` | `fd-find` (`fd` in `pacman`/`brew`) | Fast `.gitignore`-aware file discovery (replaces `find`) |
+| `rg` | `ripgrep` | SIMD-accelerated regex & literal content search (replaces `grep`) |
+| `bat` | `bat` | Line-numbered, paging-free file & range output (replaces `cat`/`head`/`tail`) |
+| `sd` | `sd` | Predictable fixed-string & regex text replacement (replaces `sed -i`) |
+| `ast-grep` | `ast-grep` | Tree-sitter structural AST search & rewrite on unindexed files |
+| `srgn` | `srgn` | Grammar-scoped regex replacement (comments, strings, imports) |
+
+```bash
+# Install via Cargo:
+cargo install fd-find ripgrep bat sd ast-grep srgn --locked
+
+# Or via system package managers (Arch/Manjaro / macOS Homebrew):
+# pacman -S fd ripgrep bat sd ast-grep srgn
+# brew install fd ripgrep bat sd ast-grep srgn
+```
+
 ---
 
 ## Global Flags
@@ -226,11 +270,12 @@ Every capability is available both as an `ax` CLI subcommand and as a strongly t
 | `ax inject` | `inject_section` | `[PATH]`, `--placeholder`, `--allow-multiple`, `--format` (`org`, `markdown`), `--heading`, `--action` (`replace_body`, `append_body`, `prepend_body`), `--content`, `--expected-blake3`, `--max-lines-guard`, `--dry-run` | Injects content at explicit placeholders or Org/Markdown heading targets. |
 | `ax batch` | `batch_tools` | `--steps-json`, `--dry-run` | Executes an ordered sequence of tool steps as one atomic rollback-safe transaction. |
 
-### Server Entrypoint
+### Server & Agent Setup Entrypoints
 
 | CLI Subcommand | Key Flags | Summary |
 | :--- | :--- | :--- |
-| `ax serve` | `--mcp` (required), `--allow-root <DIR>` (repeatable) | Runs the FD 1-pure Model Context Protocol (`MCP`) stdio JSON-RPC 2.0 server with dynamic multi-workspace routing (`WorkspacePool`, MCP roots, per-call `"repo"`, and optional `--allow-root` confinement). |
+| `ax serve` | `--mcp` (required), `--allow-root <DIR>` (repeatable), `--default-slice-budget <TOKENS>` | Runs the FD 1-pure Model Context Protocol (`MCP`) stdio JSON-RPC 2.0 server with dynamic multi-workspace routing (`WorkspacePool`, MCP roots, per-call `"repo"`, and optional `--allow-root` confinement). |
+| `ax instructions` *(alias `ax prompt`)* | `--server-name <NAME>`, `--shell-tools <standard\|modern-rust>`, `--lsp-policy <fail-closed\|allow-ast-fallback>` | Emits a ready-to-pipe Zero-Overlap agent system-prompt block on `FD 1` (`stdout`) for `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, Mistral, and custom agent hosts. |
 
 Every tool subcommand also accepts `--input-json <JSON_OR_DASH>` to supply the exact schema-validated JSON payload (or `-` to read it from `stdin`). In `ax serve --mcp` mode, every tool schema also accepts an optional `"repo"` parameter for dynamic per-call workspace targeting.
 
@@ -270,7 +315,7 @@ Every tool subcommand also accepts `--input-json <JSON_OR_DASH>` to supply the e
 - **[`architecture/CHRONICLE.md`](architecture/CHRONICLE.md)** — Prose-first engineering chronicle of the architectural trade-offs, lock-free storage design, and monorepo hardening evolution.
 - **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — Contributor guide covering core engineering invariants and step-by-step checklists for adding new Tree-sitter language grammars and headless LSP adapters.
 - **[`SECURITY.md`](SECURITY.md)** — Supported versions, hardened confinement boundaries, and dual-channel coordinated vulnerability disclosure policy.
-- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history and `v0.2.0` upgrade notes.
+- **[`CHANGELOG.md`](CHANGELOG.md)** — Release history and `v0.2.1` upgrade notes.
 - **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)** — Deterministically generated license inventory of all 202 third-party crates.
 
 ---

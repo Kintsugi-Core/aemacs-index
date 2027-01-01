@@ -22,7 +22,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-aemacs-index = { version = "0.2.0", path = "../aemacs-index" }
+aemacs-index = { version = "0.2.1", path = "../aemacs-index" }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

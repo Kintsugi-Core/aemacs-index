@@ -10,6 +10,7 @@
 /docs/
 /.agents/
 /playtest/
+**/*.md.temp
 
 # Python caches & tooling
 __pycache__/

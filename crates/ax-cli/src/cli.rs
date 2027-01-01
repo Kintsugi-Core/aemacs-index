@@ -120,6 +120,9 @@ pub(crate) enum Commands {
     InspectDoc(InspectDocArgs),
     /// Run the FD 1-pure Model Context Protocol (MCP) stdio server.
     Serve(ServeArgs),
+    /// Emit a ready-to-pipe agent system-prompt block (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, Copilot, etc.) on `FD 1`.
+    #[command(visible_alias = "prompt")]
+    Instructions(InstructionsArgs),
 }
 
 /// CLI enum mirroring [`LspTrustMode`].
@@ -722,6 +725,66 @@ pub(crate) struct ServeArgs {
     pub(crate) default_slice_budget: Option<u32>,
 }
 
+/// Shell fallback profile for `ax instructions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliShellToolsProfile {
+    /// Portable zero-extra-dependency shell boundary (compilers, tests, `Git`, and paths outside `ax` roots).
+    Standard,
+    /// Enforces modern `Rust` `CLI` companions (`fd`, `rg`, `bat`, `sd`, `ast-grep`, `srgn`) for remaining non-`ax` shell commands.
+    ModernRust,
+}
+
+impl CliShellToolsProfile {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::ModernRust => "modern-rust",
+        }
+    }
+}
+
+/// Semantic `LSP` fallback policy for `ax instructions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliLspPolicy {
+    /// Fail closed when a headless `LSP` is missing or broken on `LSP`-supported languages (default).
+    FailClosed,
+    /// Permit explicit syntactic `AST` fallback (`allow_ast_fallback: true`) when no headless `LSP` is installed.
+    AllowAstFallback,
+}
+
+impl CliLspPolicy {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::FailClosed => "fail-closed",
+            Self::AllowAstFallback => "allow-ast-fallback",
+        }
+    }
+}
+
+/// Arguments for `ax instructions` (alias `ax prompt`).
+#[derive(Debug, Clone, Args)]
+pub(crate) struct InstructionsArgs {
+    /// Registered `MCP` server identifier in your client configuration.
+    #[arg(long = "server-name", default_value = "aemacs-index")]
+    pub(crate) server_name: String,
+    /// Shell fallback profile for commands outside `ax`'s confined roots.
+    #[arg(
+        long = "shell-tools",
+        value_enum,
+        default_value_t = CliShellToolsProfile::Standard
+    )]
+    pub(crate) shell_tools: CliShellToolsProfile,
+    /// Semantic `LSP` fallback policy in generated `code_slice` guidance.
+    #[arg(
+        long = "lsp-policy",
+        value_enum,
+        default_value_t = CliLspPolicy::FailClosed
+    )]
+    pub(crate) lsp_policy: CliLspPolicy,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct OutputOptions {
     json_mode: bool,
@@ -804,6 +867,16 @@ fn execute_cli_to_writers<W1: Write, W2: Write>(
         timings: cli.timings,
         no_ignore: cli.no_ignore,
     };
+
+    if let Commands::Instructions(ref args) = cli.command {
+        let start = Instant::now();
+        let res = emit_instructions_output(args, opts.json_mode, stdout);
+        if opts.timings {
+            emit_timing_jsonl(stderr, "instructions", None, start, res.is_ok());
+        }
+        res?;
+        return Ok(0);
+    }
 
     let open_start = Instant::now();
     let effective_trust = resolve_effective_trust(cli.trust.lsp_trust, cli.trust.sandboxed);
@@ -922,7 +995,107 @@ fn dispatch_tool_command<W1: Write, W2: Write>(
             let input = build_inspect_doc_input(args)?;
             run_tool::<InspectDocTool, _, _>(ctx, input, opts, stdout, stderr)
         }
-        Commands::Serve(_) => Ok(0),
+        Commands::Serve(_) | Commands::Instructions(_) => Ok(0),
+    }
+}
+
+fn validate_instructions_server_name(raw: &str) -> Result<&str, AxError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '`' | '"' | '\\'))
+    {
+        return Err(AxError::SchemaOrUsageValidation {
+            message: "--server-name must be a single non-empty identifier without whitespace, control characters, quotes, or backticks".to_owned(),
+        });
+    }
+    Ok(trimmed)
+}
+
+#[must_use]
+fn render_agent_instructions_markdown(
+    server_name: &str,
+    shell_tools: CliShellToolsProfile,
+    lsp_policy: CliLspPolicy,
+) -> String {
+    let lsp_rule = match lsp_policy {
+        CliLspPolicy::FailClosed => {
+            "**Fail-Closed LSP Rule:** Never set `allow_ast_fallback: true` on LSP-supported languages (`Rust`, `Clojure`, `Python`, `Haskell`, `Go`, `TS/JS`, `C/C++`)—missing or broken headless LSPs must fail loudly rather than degrading silently to syntactic AST!"
+        }
+        CliLspPolicy::AllowAstFallback => {
+            "**Semantic-First Slicing Rule:** Prefer `SCIP` or headless `LSP` provenance by default; pass `allow_ast_fallback: true` only when no offline `.scip` index or headless `LSP` binary is installed for the target language."
+        }
+    };
+
+    let shell_companion_rule = match shell_tools {
+        CliShellToolsProfile::Standard => format!(
+            "   - For any file inspection or text processing outside `{server_name}`'s `--allow-root` confinement, prefer modern Rust CLI companions (`fd`, `rg`, `bat`, `sd`, `ast-grep`, `srgn`) when installed, and avoid destructive in-place `sed -i` or `awk` mutations."
+        ),
+        CliShellToolsProfile::ModernRust => format!(
+            "   - In those remaining shell commands outside `{server_name}`'s `--allow-root` confinement, bundle modern Rust CLI tools (`fd`, `rg`, `bat --style=numbers,header --color=never --paging=never`, `sd --fixed-strings`, `ast-grep`, `srgn`); legacy POSIX tools (`ls`, `grep`, `find`, `cat`, `head`, `tail`, `sed -i`, `awk`) are strictly forbidden everywhere."
+        ),
+    };
+
+    [
+        format!(
+            "## Mandatory `{server_name}` (`ax`) MCP & Shell Tooling Standard (Strict Zero-Overlap Partition)"
+        ),
+        String::new(),
+        format!(
+            "1. **DOMAIN 1 — Code, AST, Graph, Causal Slicing, Docs (`.org`/`.md`/`PDF`/`DOCX`/`ODT`) & File Mutations Inside Any Accessible Directory or Repository (`# {server_name}` MCP EXCLUSIVE — NEVER fall back to `fd`, `rg`, `bat`, `sd`, `ast-grep`, `srgn`, or built-in text `read_file` / `edit_file` loops for these!):**"
+        ),
+        format!(
+            "   Whenever `{server_name}` is connected as an MCP server, execute **all** file discovery, literal/regex search, AST skeleton/span reading, symbol-graph queries, causal program slicing, structured document inspection/injection, scoped replacements, structural AST refactorings, and file writes **exclusively** through `{server_name}` MCP tools — across **both Git repositories and non-Git directories** accessible to the server (your active MCP client workspace root by default when `\"repo\"` is omitted, or **any** directory permitted by OS/sandbox permissions and optional `--allow-root` boundaries—including MCP tool schema files, step overflow outputs, or `/tmp` when unconfined—by passing `\"repo\": \"/abs/path\"` on any tool call without spawning shell commands):"
+        ),
+        "   - **File discovery (replaces `fd` / `find`):** `list_files` (`include_globs`, `exclude_globs`, `root_subdir`, `max_depth`, `respect_gitignore`, optional `repo`).".to_owned(),
+        "   - **Regex & literal search (replaces `rg` / `grep`):** `grep_search` (`pattern`, `is_regex`, `include_globs`, `exclude_globs`, `context_lines`, `respect_gitignore`, optional `repo`).".to_owned(),
+        format!(
+            "   - **Architecture, symbol graph & causal slicing:** `repo_map` (`token_budget`), `symbol_graph_query` (`query: {{\"mode\": \"god_nodes\" | \"shortest_path\" | \"neighbors\" | \"community\", ...}}`), and `code_slice` (`symbol`, `direction: \"both\" | \"incoming\" | \"outgoing\"`, `max_depth`, `token_budget`). {lsp_rule}"
+        ),
+        "   - **Token-efficient code & AST reading (replaces `bat` / `cat` / full-file reads):** `repo_skeleton` (`paths`, `token_budget` — always inspect signatures before reading full implementation bodies!), `read_code_spans` (`requests: [{\"path\", \"ranges\": [{\"start_line\", \"end_line\"}]}]`), `read_many_files`, `parse_ast`.".to_owned(),
+        "   - **Structured `.org` / `.md` / `.pdf` / `.docx` / `.odt` reading & section surgery:** `inspect_doc` (`path`, `outline_only: true` or `heading_path: [...]`) and `inject_section` (`path`, `target`, `content`, `expected_blake3_8` / `expected_file_sha256`).".to_owned(),
+        "   - **Syntactically scoped text/regex replacement (replaces BOTH `sd` and `srgn` — zero shell single-quote hazards on `'a`!):** `scoped_replace` (`paths_or_globs`, `scope: \"comments\" | \"doc_comments\" | \"strings\" | \"imports\" | {\"function\": {\"name\": \"...\"}} | {\"struct\": {\"name\": \"...\"}} | {\"line_range\": {\"start_line\": N, \"end_line\": M}}`, `search`, `replacement`, `is_regex`, `expected_blake3_8`).".to_owned(),
+        "   - **Structural AST refactoring (replaces `ast-grep` CLI!):** `ast_refactor` (`paths_or_globs`, `language`, `rules: [{\"id\": \"...\", \"pattern\": \"...\", \"rewrite\": \"...\"}]`, `dry_run`).".to_owned(),
+        "   - **File writes, hash verification & ACID multi-step transactions:** `write_file` (`path`, `content`, `mode: \"create_new\" | \"overwrite\" | \"append\"`, `expected_blake3_8`), `verify_hashes` (`targets: [{\"path\", ...}]`), and **`batch_tools`** (`steps: [{\"step_id\": \"...\", \"tool\": \"...\", \"arguments\": {...}}]` — atomic `AXJ1` rollback across multiple edits/files in one call!).".to_owned(),
+        format!(
+            "2. **DOMAIN 2 — Shell Command Execution (ONLY for Compilers/Tests/Git & Paths Outside `{server_name}` `--allow-root` Confinement):**"
+        ),
+        format!(
+            "   - Reserve shell execution **only** for: **(a)** running compilers, test suites, linters, package managers, build scripts, and version control (`cargo`, `just`, `git`, `pytest`, `pnpm`, `go test`, etc.), or **(b)** system diagnostics and paths strictly outside `{server_name}`'s `--allow-root` confinement (e.g., `/tmp`, `/etc`, or environments where `{server_name}` is unavailable)."
+        ),
+        shell_companion_rule,
+        "3. **DOMAIN 3 — Built-in Multimodal & Streaming Exceptions:**".to_owned(),
+        format!(
+            "   - Reserve built-in client file readers **exclusively** for multimodal binary media (images, audio, video, spreadsheets, or visual PDF page rendering), and built-in streaming writers only for large append-only streams or non-workspace artifacts outside `{server_name}` confinement.\n"
+        ),
+    ]
+    .join("\n")
+}
+
+fn emit_instructions_output<W: Write>(
+    args: &InstructionsArgs,
+    json_mode: bool,
+    stdout: &mut W,
+) -> Result<(), AxError> {
+    let server_name = validate_instructions_server_name(&args.server_name)?;
+    let markdown =
+        render_agent_instructions_markdown(server_name, args.shell_tools, args.lsp_policy);
+    if json_mode {
+        let payload = json!({
+            "version": engine_version(),
+            "server_name": server_name,
+            "shell_tools": args.shell_tools.as_str(),
+            "lsp_policy": args.lsp_policy.as_str(),
+            "markdown": markdown,
+        });
+        let serialized =
+            serde_json::to_string(&payload).map_err(|err| AxError::InternalIoOrIndexError {
+                message: format!("failed to serialize instructions JSON payload: {err}"),
+            })?;
+        write_cli_stdout_pipe_safe(stdout, &serialized, true)
+    } else {
+        write_cli_stdout_pipe_safe(stdout, &markdown, true)
     }
 }
 

@@ -981,4 +981,91 @@ fn validate_account(acc: &Account) -> u64 {
         ));
         Ok(())
     }
+
+    #[test]
+    fn cli_instructions_profiles_alias_json_validation_and_broken_pipe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Must succeed even when `--repo` points to a nonexistent path (workspace-free command).
+        let missing_dir = Path::new("/nonexistent/ax-instructions-workspace-free-test");
+        let default_out = run_cli(missing_dir, &["instructions"])?;
+        assert_eq!(default_out.exit_code, 0);
+        assert_eq!(default_out.stderr, b"");
+        let default_md = String::from_utf8(default_out.stdout)?;
+        assert!(
+            default_md.contains("Mandatory `aemacs-index` (`ax`) MCP & Shell Tooling Standard")
+        );
+        assert!(default_md.contains("both Git repositories and non-Git directories"));
+        assert!(default_md.contains("Fail-Closed LSP Rule:"));
+        assert!(default_md.contains("\n   Whenever `aemacs-index` is connected"));
+        assert!(default_md.contains("\n   - **File discovery"));
+        assert!(default_md.contains(
+            "\n   - For any file inspection or text processing outside `aemacs-index`'s `--allow-root` confinement, prefer modern Rust CLI companions (`fd`, `rg`, `bat`, `sd`, `ast-grep`, `srgn`)"
+        ));
+
+        // `ax prompt` visible alias must be byte-identical to `ax instructions`.
+        let alias_out = run_cli(missing_dir, &["prompt"])?;
+        assert_eq!(alias_out.exit_code, 0);
+        assert_eq!(alias_out.stdout.as_slice(), default_md.as_bytes());
+
+        // Custom server name, `modern-rust` shell profile, and `allow-ast-fallback` LSP policy.
+        let custom_out = run_cli(
+            missing_dir,
+            &[
+                "instructions",
+                "--server-name",
+                "ax-enterprise",
+                "--shell-tools",
+                "modern-rust",
+                "--lsp-policy",
+                "allow-ast-fallback",
+            ],
+        )?;
+        assert_eq!(custom_out.exit_code, 0);
+        let custom_md = String::from_utf8(custom_out.stdout)?;
+        assert!(custom_md.contains("Mandatory `ax-enterprise` (`ax`) MCP"));
+        assert!(custom_md.contains("legacy POSIX tools"));
+        assert!(custom_md.contains("Semantic-First Slicing Rule:"));
+
+        // `--json` mode emits structured FD 1 JSON.
+        let json_out = run_cli(
+            missing_dir,
+            &[
+                "--json",
+                "instructions",
+                "--server-name",
+                "ax",
+                "--shell-tools",
+                "modern-rust",
+            ],
+        )?;
+        assert_eq!(json_out.exit_code, 0);
+        let parsed: Value = serde_json::from_slice(&json_out.stdout)?;
+        assert_eq!(parsed["server_name"], "ax");
+        assert_eq!(parsed["shell_tools"], "modern-rust");
+        assert_eq!(parsed["lsp_policy"], "fail-closed");
+        assert!(
+            parsed["markdown"]
+                .as_str()
+                .is_some_and(|s| s.contains("Mandatory `ax` (`ax`) MCP"))
+        );
+
+        // Invalid `--server-name` values (empty, whitespace, backticks) fail closed with exit 2.
+        for bad_name in ["", "   ", "bad name", "bad`tick", "bad\"quote"] {
+            let bad = run_cli(missing_dir, &["instructions", "--server-name", bad_name])?;
+            assert_eq!(bad.exit_code, 2, "expected exit 2 for {bad_name:?}");
+            assert_eq!(bad.stdout, b"");
+        }
+
+        // BrokenPipe on stdout exits 0 with empty stderr.
+        let parsed_cli = Cli::try_parse_from(["ax", "instructions"])?;
+        let mut broken_out = FailingWriter::on_write(io::ErrorKind::BrokenPipe);
+        let mut stderr = Vec::new();
+        assert_eq!(
+            cli::run_with_io(parsed_cli, &mut broken_out, &mut stderr),
+            0
+        );
+        assert_eq!(stderr, b"");
+
+        Ok(())
+    }
 }

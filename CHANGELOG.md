@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.2.1] - 2027-01-01
+
+### Added
+
+- **Ecosystem-Agnostic Agent System-Prompt Generator (`ax instructions` / `ax prompt`):**
+  - Added workspace-free `ax instructions` (visible alias `ax prompt`) emitting a ready-to-pipe Zero-Overlap MCP & shell routing standard directly on `FD 1` (`stdout`, with `--json` and `EPIPE` pipe safety) for `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, Mistral, and custom agent configurations.
+  - Added `--server-name <NAME>` (validated fail-closed against injection/whitespace), `--shell-tools <standard|modern-rust>`, and `--lsp-policy <fail-closed|allow-ast-fallback>` customization profiles.
+  - Clarified non-Git directory targeting via per-call `"repo"` within `ax serve --mcp --allow-root` confinement boundaries and documented all six recommended companion Rust CLI tools (`fd`, `rg`, `bat`, `sd`, `ast-grep`, `srgn`) in [`README.md`](README.md).
+
+---
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
@@ -51,5 +62,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Layer 4 — KV-Prefix Budget Packing & Crash-Atomic Mutations:** Two-Zone token budget packing (`ZONE_A` backbone + `ZONE_B` task frontier), `[READ_RECIPE]` span pointers, bounded ODT/DOCX/PDF document extraction, and rollback-safe mutations (`ast_refactor`, `scoped_replace`, `write_file`, `inject_section`, and `batch_tools` backed by `AXJ1` undo journals).
 - Reproducible offline CycloneDX v1.7 (`ECMA-424`) SBOM and third-party license notice generation (`./scripts/generate_sbom.sh`, `THIRD_PARTY_NOTICES.md`).
 
+[0.2.1]: https://github.com/Kintsugi-Core/aemacs-index/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Kintsugi-Core/aemacs-index/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Kintsugi-Core/aemacs-index/releases/tag/v0.1.0

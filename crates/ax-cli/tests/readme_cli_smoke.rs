@@ -400,6 +400,12 @@ fn readme_18_cli_commands_smoke() -> TestResult {
     verify_discovery_and_read_commands(&repo, ws.path())?;
     verify_mutation_dry_run_commands(&repo, ws.path())?;
 
+    // Agent system-prompt setup (`ax instructions` & `ax prompt` alias, workspace-free).
+    let instructions_md = run_ax_expect_ok(&["instructions"])?;
+    assert!(instructions_md.contains("Mandatory `aemacs-index` (`ax`) MCP"));
+    let prompt_alias_md = run_ax_expect_ok(&["prompt", "--shell-tools", "modern-rust"])?;
+    assert!(prompt_alias_md.contains("legacy POSIX tools"));
+
     Ok(())
 }
 
